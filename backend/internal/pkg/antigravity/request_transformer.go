@@ -876,10 +876,6 @@ func buildGenerationConfig(req *ClaudeRequest) *GeminiGenerationConfig {
 	return config
 }
 
-func hasWebSearchTool(tools []ClaudeTool) bool {
-	return hasWebSearchToolMatching(tools, isWebSearchTool)
-}
-
 func hasWebSearchToolMatching(tools []ClaudeTool, matches func(ClaudeTool) bool) bool {
 	for _, tool := range tools {
 		if matches(tool) {
@@ -889,12 +885,8 @@ func hasWebSearchToolMatching(tools []ClaudeTool, matches func(ClaudeTool) bool)
 	return false
 }
 
-// hasClientFunctionTools 判断是否存在可转发的客户端 function/custom 工具。
+// hasClientFunctionToolsMatching 判断是否存在可转发的客户端 function/custom 工具。
 // 内置 web_search / code_execution 不算客户端工具。
-func hasClientFunctionTools(tools []ClaudeTool) bool {
-	return hasClientFunctionToolsMatching(tools, isWebSearchTool)
-}
-
 func hasClientFunctionToolsMatching(tools []ClaudeTool, matches func(ClaudeTool) bool) bool {
 	for _, tool := range tools {
 		if matches(tool) || isCodeExecutionTool(tool) {

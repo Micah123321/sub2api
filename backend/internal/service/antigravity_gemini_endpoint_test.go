@@ -15,6 +15,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAccountHasAntigravityPaidTier(t *testing.T) {
+	require.False(t, accountHasAntigravityPaidTier(nil))
+	require.False(t, accountHasAntigravityPaidTier(&Account{}))
+	for _, tc := range []struct {
+		plan string
+		paid bool
+	}{
+		{"Pro", true},
+		{" uLtRa ", true},
+		{"g1-pro-tier", true},
+		{"g1-ultra-tier", true},
+		{"g1-pro-plus-tier", true},
+		{"g1-ultra-lite-tier", true},
+		{" G1-ULTRA-LITE-TIER ", true},
+		{"", false},
+		{" ", false},
+		{"Free", false},
+		{"free-tier", false},
+		{"enterprise", false},
+		{"g1-pro-plus", false},
+		{"g1-ultra-lite", false},
+		{"g1-enterprise-tier", false},
+	} {
+		t.Run(tc.plan, func(t *testing.T) {
+			account := &Account{Credentials: map[string]any{"plan_type": tc.plan}}
+			require.Equal(t, tc.paid, accountHasAntigravityPaidTier(account))
+		})
+	}
+}
+
 func TestAntigravityGeminiEndpointSelection(t *testing.T) {
 	old := antigravity.BaseURLs
 	antigravity.BaseURLs = []string{"https://prod.test", "https://daily.test"}
@@ -25,6 +55,13 @@ func TestAntigravityGeminiEndpointSelection(t *testing.T) {
 		{"pro", "Pro", "", "gemini-2.5-pro", "https://daily.test"},
 		{"ultra", " uLtRa ", "", "gemini-2.5-pro", "https://daily.test"},
 		{"tier-id", "g1-pro-tier", "", "models/gemini-2.5-pro", "https://daily.test"},
+		{"ultra-tier-id", "g1-ultra-tier", "", "gemini-2.5-pro", "https://daily.test"},
+		{"pro-plus-tier-id", "g1-pro-plus-tier", "", "gemini-2.5-pro", "https://daily.test"},
+		{"ultra-lite-tier-id", " G1-ULTRA-LITE-TIER ", "", "gemini-2.5-pro", "https://daily.test"},
+		{"ultra-lite-claude", "g1-ultra-lite-tier", "", "claude-sonnet-4-5", "https://prod.test"},
+		{"ultra-lite-explicit-prod", "g1-ultra-lite-tier", "prod", "gemini-2.5-pro", "https://prod.test"},
+		{"pro-plus-explicit-invalid", "g1-pro-plus-tier", "invalid", "gemini-2.5-pro", "https://prod.test"},
+		{"ultra-lite-claude-explicit", "g1-ultra-lite-tier", "daily", "claude-sonnet-4-5", "https://daily.test"},
 		{"free", "Free", "", "gemini-2.5-pro", "https://prod.test"},
 		{"unknown", "enterprise", "", "gemini-2.5-pro", "https://prod.test"},
 		{"claude-paid", "Ultra", "", "claude-sonnet-4-5", "https://prod.test"},
@@ -62,6 +99,9 @@ func TestAntigravityGeminiQuotaEndpointMerge(t *testing.T) {
 		wantGeminiPresent bool
 	}{
 		{"paid", "Pro", "", false, 75, true},
+		{"pro-plus", "g1-pro-plus-tier", "", false, 75, true},
+		{"ultra-lite", "g1-ultra-lite-tier", "", false, 75, true},
+		{"ultra-lite-explicit-prod", "g1-ultra-lite-tier", "prod", false, 50, true},
 		{"free", "Free", "", false, 50, true},
 		{"explicit-prod", "Ultra", "prod", false, 50, true},
 		{"explicit-daily", "Free", "daily", false, 75, true},

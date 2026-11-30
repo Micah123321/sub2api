@@ -28,7 +28,9 @@ func plusUsageTestSettings(t *testing.T, enabled bool) {
 }
 func TestPlusUsageSchedulerPreviousBindingWithoutAdvanced(t *testing.T) {
 	plusUsageTestSettings(t, true)
-	cached := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+	cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+	require.True(t, ok)
+	require.NotNil(t, cached)
 	cached.enabled = false
 	now := time.Now()
 	bound := plusUsageTestAccount(1, now, 4*time.Hour, 10)
@@ -50,7 +52,9 @@ func TestPlusUsageSchedulerLegacySessionReportsAffinityForWait(t *testing.T) {
 	for _, transport := range []OpenAIUpstreamTransport{OpenAIUpstreamTransportAny, OpenAIUpstreamTransportResponsesWebsocketV2} {
 		t.Run(string(transport), func(t *testing.T) {
 			plusUsageTestSettings(t, true)
-			cached := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+			cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+			require.True(t, ok)
+			require.NotNil(t, cached)
 			cached.enabled = false
 			now := time.Now()
 			owner := plusUsageTestAccount(1, now, 4*time.Hour, 10)
@@ -75,7 +79,9 @@ func TestPlusUsageSchedulerImmovablePreviousExhausted(t *testing.T) {
 	for _, advanced := range []bool{false, true} {
 		t.Run(fmt.Sprint(advanced), func(t *testing.T) {
 			plusUsageTestSettings(t, true)
-			cached := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+			cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+			require.True(t, ok)
+			require.NotNil(t, cached)
 			cached.enabled = advanced
 			now := time.Now()
 			bound := plusUsageTestAccount(1, now, 4*time.Hour, 100)

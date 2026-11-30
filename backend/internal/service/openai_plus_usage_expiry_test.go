@@ -88,7 +88,10 @@ func TestPlusUsageSchedulerExpirySelection(t *testing.T) {
 		for _, sticky := range []bool{false, true} {
 			t.Run(fmt.Sprintf("advanced=%v/sticky=%v", advanced, sticky), func(t *testing.T) {
 				plusUsageTestSettings(t, true)
-				openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting).enabled = advanced
+				cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+				require.True(t, ok)
+				require.NotNil(t, cached)
+				cached.enabled = advanced
 				now := time.Now()
 				older := plusUsageTestAccount(1, now, 6*time.Hour, 50)
 				newer := plusUsageTestAccount(2, now, time.Hour, 0)

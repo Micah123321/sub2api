@@ -1,6 +1,6 @@
 # Performance candidate 2026-12-01
 
-Status: review candidate; not deployed and not approved for production activation.
+Status: published release candidate; deployment requested, but production activation is pending successful validation and an artifact-bound command plan.
 
 ## Source baseline
 
@@ -19,7 +19,9 @@ The application starts from the deployed 0.2.26-custom-selected-20261129 gateway
 
 Completed on this candidate: full Go build, Go vet with unit tags for repository/service/handlers, main frontend TypeScript and Vite production build, panel TypeScript checks and web/server production build. Integration review found and fixed an incomplete test file, a missing Go import, two image-detail polling regressions, delayed account-cache eviction, excessive platform invalidation, serial outbox metadata reads, business-pool lease starvation and duplicate parent reads. Focused regression cases were added. Dedicated lock connections add up to two transient database sessions per instance without consuming business-pool slots. CI Go version verification now reads go.mod.
 
-Pending: actual candidate Go/Vitest behavioral suites, main frontend locale completeness test, isolated PostgreSQL/Redis migration/concurrency validation and headless browser screenshots/interactions. The host currently has no reviewed isolation profile targeting this candidate directory. Earlier passing tests from the development workspace do not validate this production-baseline port. Builds alone do not prove functional compatibility.
+The first published commit (faa5a280d) passed CI frontend typecheck/critical Vitest and release helpers. CI exposed 29 Go lint findings, outdated model/cache accounting test contracts, two scheduler fixture mismatches, an incomplete Apple container fixture, and a pre-existing Ultra sub-tier recognition gap. The follow-up patch addresses these without suppressing checks or changing production model order or cache accounting rules; a fresh CI result is required.
+
+Pending: successful candidate Go behavioral suites, panel Vitest, main frontend locale completeness test, isolated PostgreSQL/Redis migration/concurrency validation and headless browser screenshots/interactions. The host currently has no reviewed isolation profile targeting this candidate directory. Earlier passing tests from the development workspace do not validate this production-baseline port. Builds alone do not prove functional compatibility.
 
 ## Deployment constraints
 

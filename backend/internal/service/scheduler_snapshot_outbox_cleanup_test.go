@@ -1180,7 +1180,7 @@ func TestSchedulerSnapshotServiceEmptyPollDoesNotReleaseRunningRebuild(t *testin
 	repo := &outboxCleanupRepo{
 		events:    []SchedulerOutboxEvent{{ID: 1, CreatedAt: time.Now().Add(-time.Hour)}},
 		rows:      []int64{1},
-		processed: map[int64]bool{1: true},
+		processed: map[int64]bool{1: false},
 	}
 	cfg := &config.Config{
 		Gateway: config.GatewayConfig{
@@ -1205,7 +1205,10 @@ func TestSchedulerSnapshotServiceEmptyPollDoesNotReleaseRunningRebuild(t *testin
 
 	// The empty batch proves recovery for episode/retry state, but it must not
 	// release ownership of the still-running rebuild.
+	repo.processed[1] = true
 	svc.pollOutbox()
+	// Reintroduce lag so the running-owner check, rather than no backlog, prevents a second rebuild.
+	repo.processed[1] = false
 
 	secondDone := make(chan struct{})
 	go func() {

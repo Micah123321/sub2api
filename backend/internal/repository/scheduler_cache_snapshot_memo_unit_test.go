@@ -424,13 +424,16 @@ func TestSchedulerCacheSnapshotMemoRetireReopenAndRepublish(t *testing.T) {
 
 func TestSchedulerCacheSnapshotMemoEmptyAndNilMetadataAreNotCached(t *testing.T) {
 	ctx := context.Background()
-	cache, _, _ := newSchedulerCacheMemoUnit(t, defaultSchedulerSnapshotWriteChunkSize)
+	cache, redisServer, _ := newSchedulerCacheMemoUnit(t, defaultSchedulerSnapshotWriteChunkSize)
 
 	t.Run("empty zset", func(t *testing.T) {
 		bucket := memoTestBucket(110)
 		_, err := cache.writeAccountIDs(ctx, []service.Account{memoTestAccount(81, "a")})
 		require.NoError(t, err)
 		memoPublish(t, cache, bucket)
+		require.Empty(t, memoRead(t, cache, bucket))
+		require.Zero(t, memoEntryCount(cache))
+		redisServer.FastForward(schedulerEmptySnapshotTTL + time.Millisecond)
 		memoRequireMiss(t, cache, bucket)
 
 		active := cache.rdb.Get(ctx, schedulerBucketKey(schedulerActivePrefix, bucket)).Val()

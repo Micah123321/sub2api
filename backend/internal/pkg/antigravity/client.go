@@ -805,20 +805,12 @@ func (c *Client) fetchAvailableModels(ctx context.Context, availableURLs []strin
 	return nil, nil, lastErr
 }
 
-func (c *Client) fetchAvailableModelsHTTPClient() *http.Client {
-	return c.fetchAvailableModelsHTTPClientWithURLs(BaseURLs)
-}
-
 func (c *Client) fetchAvailableModelsHTTPClientWithURLs(baseURLs []string) *http.Client {
 	fetchClient := *c.httpClient
 	fetchClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return checkFetchAvailableModelsRedirectWithURLs(req, via, baseURLs)
 	}
 	return &fetchClient
-}
-
-func checkFetchAvailableModelsRedirect(req *http.Request, via []*http.Request) error {
-	return checkFetchAvailableModelsRedirectWithURLs(req, via, BaseURLs)
 }
 
 func checkFetchAvailableModelsRedirectWithURLs(req *http.Request, via []*http.Request, baseURLs []string) error {
@@ -832,10 +824,6 @@ func checkFetchAvailableModelsRedirectWithURLs(req *http.Request, via []*http.Re
 		return fmt.Errorf("redirect to unsupported host: %s", req.URL.Hostname())
 	}
 	return nil
-}
-
-func isAllowedFetchAvailableModelsRedirectHost(host string) bool {
-	return isAllowedFetchAvailableModelsRedirectHostWithURLs(host, BaseURLs)
 }
 
 func isAllowedFetchAvailableModelsRedirectHostWithURLs(host string, baseURLs []string) bool {

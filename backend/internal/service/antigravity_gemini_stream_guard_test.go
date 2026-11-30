@@ -45,7 +45,7 @@ func TestGeminiGuardScopeCancellationAndBudget(t *testing.T) {
 	require.Zero(t, geminiEmptyContentError("MAX_TOKENS", "", 1, 100000, 0, 0).SameAccountRetryMax)
 	require.Equal(t, NextAccountStop, geminiEmptyContentError("SAFETY", "", 1, 0, 0, 0).NextAccountAction)
 	reader, writer := io.Pipe()
-	defer writer.Close()
+	defer func() { _ = writer.Close() }()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.ErrorIs(t, service.guardGeminiResponse(ctx, nil, &http.Response{Body: reader}, "gemini-4-neon", 0), context.Canceled)

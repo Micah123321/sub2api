@@ -109,7 +109,7 @@ waiting:
 	}
 	// A handler may already have sent a queue keepalive. Never retry a committed response.
 	if c != nil && c.Writer.Written() {
-		return errors.New("Gemini upstream returned no content after response commit")
+		return errors.New("gemini upstream returned no content after response commit")
 	}
 	return err
 }
@@ -130,7 +130,7 @@ func readGeminiContentPrefixLimit(body io.ReadCloser, requestBytes int, started 
 		if prefix.Len()+len(fragment) > maxBytes {
 			return nil, geminiEmptyContentError(finish, block, lines, promptTokens, requestBytes, time.Since(started))
 		}
-		prefix.Write(fragment)
+		_, _ = prefix.Write(fragment)
 		if err == bufio.ErrBufferFull {
 			continue
 		}

@@ -22,7 +22,9 @@ func TestEmailBlacklistBatchDisableWithoutOptionalTables(t *testing.T) {
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = db.Close() })
 			client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-			repo := NewUserRepository(client, db).(service.UserEmailBlacklistRepository)
+			repo, ok := NewUserRepository(client, db).(service.UserEmailBlacklistRepository)
+			require.True(t, ok)
+			require.NotNil(t, repo)
 			mock.ExpectBegin()
 			query := mock.ExpectQuery(`(?s)UPDATE users SET status = .*role <> .*RETURNING id`).WithArgs(service.StatusDisabled, "{9,3}", service.RoleAdmin)
 			if fail {
@@ -53,7 +55,7 @@ func TestEmailBlacklistPostgresWithoutOptionalTables(t *testing.T) {
 	}
 	db, err := sql.Open("postgres", dsn)
 	require.NoError(t, err)
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	db.SetMaxOpenConns(1)
 	ctx := context.Background()
 	var database string
@@ -64,7 +66,9 @@ func TestEmailBlacklistPostgresWithoutOptionalTables(t *testing.T) {
 	_, err = db.ExecContext(ctx, `INSERT INTO users (id,email,status,role) VALUES (1,'A.B+test@googlemail.com','active','user'),(2,'ab@gmail.com','active','admin'),(3,'ab@gmail.com','disabled','user'),(4,'other@example.test','active','user')`)
 	require.NoError(t, err)
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
-	repo := NewUserRepository(client, db).(service.UserEmailBlacklistRepository)
+	repo, ok := NewUserRepository(client, db).(service.UserEmailBlacklistRepository)
+	require.True(t, ok)
+	require.NotNil(t, repo)
 	matches, err := repo.ListActiveUsersByEmailAliasProbeKeys(ctx, []string{"ab@gmailcom", "ab@googlemailcom"})
 	require.NoError(t, err)
 	require.Len(t, matches, 1)

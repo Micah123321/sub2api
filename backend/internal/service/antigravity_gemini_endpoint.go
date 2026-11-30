@@ -12,8 +12,8 @@ func accountHasAntigravityPaidTier(account *Account) bool {
 	if account == nil {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(account.GetCredential("plan_type"))) {
-	case "pro", "ultra", "g1-pro-tier", "g1-ultra-tier":
+	switch strings.ToLower(strings.TrimSpace(antigravity.TierIDToPlanType(account.GetCredential("plan_type")))) {
+	case "pro", "ultra":
 		return true
 	default:
 		return false

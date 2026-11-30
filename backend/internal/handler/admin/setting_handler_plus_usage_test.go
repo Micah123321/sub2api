@@ -298,7 +298,7 @@ func startPlusUsageSMTP(t *testing.T, finalReply string, acknowledge <-chan stru
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		protocol := textproto.NewConn(conn)
 		if protocol.PrintfLine("220 localhost ESMTP") != nil {
@@ -347,7 +347,10 @@ func startPlusUsageSMTP(t *testing.T, finalReply string, acknowledge <-chan stru
 		}
 	}()
 	t.Cleanup(func() { _ = listener.Close(); <-done })
-	return listener.Addr().(*net.TCPAddr).Port, messages
+	addr, ok := listener.Addr().(*net.TCPAddr)
+	require.True(t, ok)
+	require.NotNil(t, addr)
+	return addr.Port, messages
 }
 
 func TestPlusUsageSMTPConfirmationAndRedactedFailure(t *testing.T) {

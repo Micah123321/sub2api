@@ -23,9 +23,14 @@ func TestDefaultModelsIncludeGPT6Astra(t *testing.T) {
 	require.Equal(t, "GPT-6 Astra", displayName)
 }
 
-func TestDefaultModelsPreferConcreteGPT56SolForAccountTests(t *testing.T) {
-	require.NotEmpty(t, DefaultModels)
-	require.Equal(t, "gpt-5.6-sol", DefaultModels[0].ID)
+func TestDefaultModelsCatalogOrderAndAccountProbe(t *testing.T) {
+	ids := DefaultModelIDs()
+	require.GreaterOrEqual(t, len(ids), 3)
+	require.Equal(t, []string{"gpt-6.2-astra", "gpt-6.2-sol", "gpt-5.6-sol"}, ids[:3])
+	require.Contains(t, ids, "gpt-5.6-sol")
+	require.Equal(t, "gpt-5.4", DefaultTestModel)
+	require.Contains(t, ids, DefaultTestModel)
+	require.NotEqual(t, ids[0], DefaultTestModel)
 }
 
 func TestDefaultModelsIncludeGPTImage25And26(t *testing.T) {

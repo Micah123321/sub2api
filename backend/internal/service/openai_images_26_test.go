@@ -108,7 +108,7 @@ func TestGPTImage26Forwarding(t *testing.T) {
 							request := httptest.NewRequest(http.MethodPost, endpoint, bytes.NewReader(upstream.lastBody))
 							request.Header.Set("Content-Type", upstream.lastReq.Header.Get("Content-Type"))
 							require.NoError(t, request.ParseMultipartForm(1<<20))
-							defer request.MultipartForm.RemoveAll()
+							defer func() { require.NoError(t, request.MultipartForm.RemoveAll()) }()
 							require.Equal(t, target, request.FormValue("model"))
 							require.Len(t, request.MultipartForm.File["image[]"], 2)
 							require.Len(t, request.MultipartForm.File["mask"], 1)

@@ -406,7 +406,12 @@ func TestGatewayModels_UnmappedOpenAIAccountsSupplementMappedModels(t *testing.T
 				require.ElementsMatch(t, tt.want, modelIDsForTest(got.Data))
 				for _, model := range got.Data {
 					require.Equal(t, "model", model.Object, model.ID)
-					require.Positive(t, model.Created, model.ID)
+					switch model.ID {
+					case "gpt-6.2-astra", "gpt-6.2-sol":
+						require.Zero(t, model.Created, model.ID)
+					default:
+						require.Positive(t, model.Created, model.ID)
+					}
 					require.Equal(t, "openai", model.OwnedBy, model.ID)
 					require.Empty(t, model.CreatedAt, model.ID)
 				}

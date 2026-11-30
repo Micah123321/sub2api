@@ -10,7 +10,10 @@ mkdir -p \
     "${STATE_DIR}/volumes" \
     "${STATE_DIR}/unowned/container" \
     "${STATE_DIR}/unowned/network" \
-    "${STATE_DIR}/unowned/volume"
+    "${STATE_DIR}/unowned/volume" \
+    "${STATE_DIR}/network-subnets" \
+    "${STATE_DIR}/create-arguments" \
+    "${STATE_DIR}/env-files"
 
 list_names() {
     local directory=$1
@@ -34,6 +37,10 @@ inspect_resource() {
     local resource_name=$2
     local label_value="apple-container"
     local address="192.168.65.4/24"
+    local subnet=""
+    if [[ "${resource_type}" == network && -f "${STATE_DIR}/network-subnets/${resource_name}" ]]; then
+        subnet="$(<"${STATE_DIR}/network-subnets/${resource_name}")"
+    fi
 
     if [[ -e "${STATE_DIR}/unowned/${resource_type}/${resource_name}" ]]; then
         label_value="other"
@@ -43,8 +50,8 @@ inspect_resource() {
         sub2api-apple-redis) address="192.168.65.3/24" ;;
     esac
 
-    printf '[{"configuration":{"labels":{"org.sub2api.stack":"%s"}},"status":{"networks":[{"ipv4Address":"%s"}]}}]\n' \
-        "${label_value}" "${address}"
+    printf '[{"configuration":{"labels":{"org.sub2api.stack":"%s"},"ipv4Subnet":"%s"},"status":{"networks":[{"ipv4Address":"%s"}]}}]\n' \
+        "${label_value}" "${subnet}" "${address}"
 }
 
 command=${1-}
@@ -82,7 +89,18 @@ case "${command}" in
                 echo default
                 list_names "${STATE_DIR}/networks"
                 ;;
-            create) touch "${STATE_DIR}/networks/$(last_argument "$@")" ;;
+            create)
+                network_name="$(last_argument "$@")"
+                subnet=""
+                while [[ $# -gt 0 ]]; do
+                    case "$1" in
+                        --subnet) subnet=$2; shift 2 ;;
+                        *) shift ;;
+                    esac
+                done
+                touch "${STATE_DIR}/networks/${network_name}"
+                printf "%s" "${subnet}" >"${STATE_DIR}/network-subnets/${network_name}"
+                ;;
             inspect) inspect_resource network "${1}" ;;
             delete) rm -f "${STATE_DIR}/networks/${1}" ;;
             *) exit 1 ;;
@@ -102,11 +120,14 @@ case "${command}" in
     image)
         subcommand=${1-}
         case "${subcommand}" in
-            inspect|pull) exit 0 ;;
+            inspect) printf '[{"id":"fake-image-id"}]' ;;
+            pull) exit 0 ;;
             *) exit 1 ;;
         esac
         ;;
     create)
+        create_arguments=("$@")
+        env_file=""
         name=""
         while [[ $# -gt 0 ]]; do
             case "$1" in
@@ -114,7 +135,11 @@ case "${command}" in
                     name=$2
                     shift 2
                     ;;
-                --label|--network|--platform|--ulimit|--env-file|--volume|--entrypoint|--publish)
+                --env-file)
+                    env_file=$2
+                    shift 2
+                    ;;
+                --label|--network|--platform|--ulimit|--volume|--entrypoint|--publish)
                     shift 2
                     ;;
                 *)
@@ -124,6 +149,10 @@ case "${command}" in
         done
         [[ -n "${name}" ]]
         touch "${STATE_DIR}/containers/${name}"
+        printf '%s\n' "${create_arguments[@]}" >"${STATE_DIR}/create-arguments/${name}"
+        if [[ -n "${env_file}" ]]; then
+            cp "${env_file}" "${STATE_DIR}/env-files/${name}"
+        fi
         ;;
     inspect)
         inspect_resource container "${1}"

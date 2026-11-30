@@ -14,7 +14,9 @@ func TestImageSizeRoutingPreservesPlusSessionAndTier(t *testing.T) {
 		for _, size := range []string{"", "3840x2160"} {
 			t.Run(fmt.Sprintf("advanced=%t/size=%s", advanced, size), func(t *testing.T) {
 				plusUsageTestSettings(t, true)
-				cached := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+				cached, ok := openAIAdvancedSchedulerSettingCache.Load().(*cachedOpenAIAdvancedSchedulerSetting)
+				require.True(t, ok)
+				require.NotNil(t, cached)
 				cached.enabled = advanced
 				now := time.Now()
 				owner := plusUsageTestAccount(1, now, 4*time.Hour, 10)

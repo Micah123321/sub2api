@@ -314,18 +314,6 @@ func (s *SchedulerSnapshotService) loadFallbackAccounts(ctx context.Context, buc
 	}
 }
 
-// loadAndPublishFallback 先取发布令牌再读数据库：令牌之后发生的 Retire 会拦下这次回写。
-// 取令牌、读库与回写共用 withSharedFallbackTimeout 的时限。
-func (s *SchedulerSnapshotService) loadAndPublishFallback(ctx context.Context, bucket SchedulerBucket, useMixed bool) ([]Account, error) {
-	ctx, cancel := s.withSharedFallbackTimeout(ctx)
-	defer cancel()
-	var token SchedulerBucketWriteToken
-	if s.cache != nil {
-		token, _ = s.cache.CaptureBucketWriteToken(ctx, bucket)
-	}
-	return s.loadAndPublishFallbackWithToken(ctx, bucket, useMixed, token)
-}
-
 func (s *SchedulerSnapshotService) loadAndPublishFallbackWithToken(ctx context.Context, bucket SchedulerBucket, useMixed bool, writeToken SchedulerBucketWriteToken) ([]Account, error) {
 	ctx, cancel := s.withSharedFallbackTimeout(ctx)
 	defer cancel()
@@ -1128,10 +1116,6 @@ func markGroupLifecycleSeen(seen map[batchSeenKey]struct{}, groupID int64) {
 	}
 }
 
-func (s *SchedulerSnapshotService) rebuildByAccount(ctx context.Context, account *Account, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}) error {
-	return s.rebuildByAccountWithPolicy(ctx, account, groupIDs, reason, seen, false)
-}
-
 // schedulerSnapshotPlatforms 返回需要维护调度快照的全部具体平台（平台清单）。
 func schedulerSnapshotPlatforms() []string {
 	return domain.CompositePrecedencePlatformIDs()
@@ -1169,10 +1153,6 @@ func schedulerCanonicalBuckets(groupID int64) []SchedulerBucket {
 		}
 	}
 	return buckets
-}
-
-func (s *SchedulerSnapshotService) rebuildByGroupIDs(ctx context.Context, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}) error {
-	return s.rebuildByGroupIDsWithPolicy(ctx, groupIDs, reason, seen, false)
 }
 
 func (s *SchedulerSnapshotService) bucketsForPlatform(platform string, groupIDs []int64, seen map[batchSeenKey]struct{}) []SchedulerBucket {

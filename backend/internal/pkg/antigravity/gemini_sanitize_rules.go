@@ -165,30 +165,30 @@ func loadGeminiSanitizeSnapshot(path string) (*geminiSanitizeSnapshot, error) {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > geminiRulesMaxFileBytes {
-		return nil, fmt.Errorf("Gemini rules must be a regular file of at most %d bytes", geminiRulesMaxFileBytes)
+		return nil, fmt.Errorf("gemini rules must be a regular file of at most %d bytes", geminiRulesMaxFileBytes)
 	}
 	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer file.Close()
+	defer func() { _ = file.Close() }()
 	info, err = file.Stat()
 	if err != nil {
 		return nil, err
 	}
 	if !info.Mode().IsRegular() || info.Size() > geminiRulesMaxFileBytes {
-		return nil, fmt.Errorf("Gemini rules file changed during open")
+		return nil, fmt.Errorf("gemini rules file changed during open")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, geminiRulesMaxFileBytes+1))
 	if err != nil {
 		return nil, err
 	}
 	if len(data) > geminiRulesMaxFileBytes {
-		return nil, fmt.Errorf("Gemini rules file exceeds size limit")
+		return nil, fmt.Errorf("gemini rules file exceeds size limit")
 	}
 	data = bytes.TrimSpace(data)
 	if len(data) == 0 || data[0] != '{' {
-		return nil, fmt.Errorf("Gemini rules must be a JSON object")
+		return nil, fmt.Errorf("gemini rules must be a JSON object")
 	}
 	mode := "off"
 	config := geminiSanitizeConfig{Mode: &mode}
@@ -198,7 +198,7 @@ func loadGeminiSanitizeSnapshot(path string) (*geminiSanitizeSnapshot, error) {
 		return nil, err
 	}
 	if err := decoder.Decode(new(any)); err != io.EOF {
-		return nil, fmt.Errorf("Gemini rules contain trailing data")
+		return nil, fmt.Errorf("gemini rules contain trailing data")
 	}
 	if config.Mode == nil {
 		return nil, fmt.Errorf("invalid Gemini rules mode")
@@ -273,10 +273,10 @@ func applyGeminiLiteralRule(text string, rule geminiSanitizeRule) (string, bool)
 	output.Grow(size)
 	start := 0
 	for _, match := range matches {
-		output.WriteString(text[start:match[0]])
-		output.WriteString(rule.replacement)
+		_, _ = output.WriteString(text[start:match[0]])
+		_, _ = output.WriteString(rule.replacement)
 		start = match[1]
 	}
-	output.WriteString(text[start:])
+	_, _ = output.WriteString(text[start:])
 	return output.String(), true
 }

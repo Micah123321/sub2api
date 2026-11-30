@@ -18,7 +18,7 @@ func TestOpsWSDependencyHandshakeKeepsTokenPrivate(t *testing.T) {
 			serverErrors <- err
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 		kind, body, err := conn.ReadMessage()
 		if err == nil {
@@ -31,7 +31,7 @@ func TestOpsWSDependencyHandshakeKeepsTokenPrivate(t *testing.T) {
 	headers := http.Header{"Origin": []string{server.URL}}
 	conn, response, err := dialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), headers)
 	require.NoError(t, err)
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	require.Equal(t, "sub2api-admin", conn.Subprotocol())
 	require.Equal(t, "sub2api-admin", response.Header.Get("Sec-WebSocket-Protocol"))
 	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("fixture")))

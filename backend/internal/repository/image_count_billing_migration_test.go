@@ -30,7 +30,7 @@ func TestImageCountBillingMigrationAppliesWithout247(t *testing.T) {
 		t.Run(map[bool]string{false: "upgrade", true: "restart"}[alreadyApplied], func(t *testing.T) {
 			db, mock, err := sqlmock.New()
 			require.NoError(t, err)
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			prepareMigrationsBootstrapExpectations(mock)
 			for _, name := range files {
 				body, err := fs.ReadFile(migrations.FS, name)
