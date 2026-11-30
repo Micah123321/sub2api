@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"log/slog"
 	"regexp"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/antigravity"
 )
 
@@ -28,11 +31,12 @@ const (
 // AntigravityQuotaFetcher 从 Antigravity API 获取额度
 type AntigravityQuotaFetcher struct {
 	proxyRepo ProxyRepository
+	cfg       *config.Config
 }
 
 // NewAntigravityQuotaFetcher 创建 AntigravityQuotaFetcher
-func NewAntigravityQuotaFetcher(proxyRepo ProxyRepository) *AntigravityQuotaFetcher {
-	return &AntigravityQuotaFetcher{proxyRepo: proxyRepo}
+func NewAntigravityQuotaFetcher(proxyRepo ProxyRepository, cfg *config.Config) *AntigravityQuotaFetcher {
+	return &AntigravityQuotaFetcher{proxyRepo: proxyRepo, cfg: cfg}
 }
 
 // CanFetch 检查是否可以获取此账户的额度
@@ -54,9 +58,22 @@ func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Accou
 		return nil, fmt.Errorf("create antigravity client failed: %w", err)
 	}
 
-	// 调用 API 获取配额
-	modelsResp, modelsRaw, err := client.FetchAvailableModels(ctx, accessToken, projectID)
-	if err != nil {
+	// Keep legacy failures or timeouts from delaying the independent Gemini request.
+	var modelsResp *antigravity.FetchAvailableModelsResponse
+	var modelsRaw map[string]any
+	var legacyFetch sync.WaitGroup
+	legacyFetch.Add(1)
+	go func() {
+		defer legacyFetch.Done()
+		modelsResp, modelsRaw, err = client.FetchAvailableModels(ctx, accessToken, projectID, resolveModelsListReadLimit(f.cfg))
+	}()
+	geminiResp, geminiRaw, geminiErr := client.FetchAvailableModelsWithURLs(ctx, accessToken, projectID, resolveAntigravityGeminiBaseURLs(account), resolveModelsListReadLimit(f.cfg))
+	legacyFetch.Wait()
+	if geminiErr != nil {
+		slog.Warn("failed to fetch Gemini endpoint quota", "account_id", account.ID, "error", geminiErr)
+		geminiResp, geminiRaw = nil, nil
+	}
+	if err != nil && (geminiErr != nil || geminiResp == nil) {
 		// 403 Forbidden: 不报错，返回 is_forbidden 标记
 		var forbiddenErr *antigravity.ForbiddenError
 		if errors.As(err, &forbiddenErr) {
@@ -78,12 +95,40 @@ func (f *AntigravityQuotaFetcher) FetchQuota(ctx context.Context, account *Accou
 		return nil, err
 	}
 
+	if err != nil {
+		slog.Warn("failed to fetch legacy endpoint quota", "account_id", account.ID, "error", err)
+		modelsResp, modelsRaw = nil, nil
+	}
+	// Replace only Gemini entries; never substitute daily data for Claude or unknown models.
+	modelsResp, modelsRaw = mergeAntigravityGeminiQuota(modelsResp, modelsRaw, geminiResp, geminiRaw)
+
 	// 调用 LoadCodeAssist 获取订阅等级和 AI Credits 余额（非关键路径，失败不影响主流程）
 	tierRaw, tierNormalized, loadResp := f.fetchSubscriptionTier(ctx, client, accessToken)
 
 	// 转换为 UsageInfo
 	usageInfo := f.buildUsageInfo(modelsResp, tierRaw, tierNormalized, loadResp)
 
+	// The per-group 5-hour and weekly windows. Not on the critical path: without them the
+	// per-model figures above are shown as before.
+	if summary, err := client.RetrieveUserQuotaSummary(ctx, accessToken, projectID); err != nil {
+		slog.Warn("failed to fetch antigravity quota summary", "account_id", account.ID, "error", err)
+	} else {
+		for _, group := range buildAntigravityQuotaGroups(summary) {
+			if group.Key != "gemini" && !strings.HasPrefix(group.Key, "gemini-") {
+				usageInfo.AntigravityQuotaGroups = append(usageInfo.AntigravityQuotaGroups, group)
+			}
+		}
+	}
+
+	if urls := resolveAntigravityGeminiBaseURLs(account); len(urls) > 0 {
+		if summary, summaryErr := client.RetrieveUserQuotaSummaryFromURL(ctx, urls[0], accessToken, projectID); summaryErr == nil {
+			for _, group := range buildAntigravityQuotaGroups(summary) {
+				if group.Key == "gemini" || strings.HasPrefix(group.Key, "gemini-") {
+					usageInfo.AntigravityQuotaGroups = append(usageInfo.AntigravityQuotaGroups, group)
+				}
+			}
+		}
+	}
 	return &QuotaResult{
 		UsageInfo: usageInfo,
 		Raw:       modelsRaw,
@@ -204,6 +249,53 @@ func (f *AntigravityQuotaFetcher) buildUsageInfo(modelsResp *antigravity.FetchAv
 	return info
 }
 
+// buildAntigravityQuotaGroups turns a quota summary into display groups, each with its
+// windows ordered 5h then weekly. Returns nil when there is nothing to show.
+func buildAntigravityQuotaGroups(summary *antigravity.QuotaSummaryResponse) []*AntigravityQuotaGroup {
+	if summary == nil {
+		return nil
+	}
+	windowOrder := map[string]int{"5h": 0, "weekly": 1}
+	var groups []*AntigravityQuotaGroup
+	for _, group := range summary.Groups {
+		if len(group.Buckets) == 0 {
+			continue
+		}
+		out := &AntigravityQuotaGroup{Name: group.DisplayName, Description: group.Description}
+		for _, bucket := range group.Buckets {
+			if out.Key == "" {
+				if i := strings.LastIndex(bucket.BucketID, "-"); i > 0 {
+					out.Key = bucket.BucketID[:i]
+				}
+			}
+			used := (1.0 - bucket.RemainingFraction) * 100
+			if used < 0 {
+				used = 0
+			}
+			window := &AntigravityQuotaWindow{Window: bucket.Window, Utilization: used}
+			if bucket.ResetTime != "" {
+				if resetAt, err := time.Parse(time.RFC3339, bucket.ResetTime); err == nil {
+					window.ResetsAt = &resetAt
+				}
+			}
+			out.Windows = append(out.Windows, window)
+		}
+		sort.SliceStable(out.Windows, func(i, j int) bool {
+			oi, iok := windowOrder[out.Windows[i].Window]
+			oj, jok := windowOrder[out.Windows[j].Window]
+			if !iok {
+				oi = len(windowOrder)
+			}
+			if !jok {
+				oj = len(windowOrder)
+			}
+			return oi < oj
+		})
+		groups = append(groups, out)
+	}
+	return groups
+}
+
 // GetProxyURL 获取账户的代理 URL
 func (f *AntigravityQuotaFetcher) GetProxyURL(ctx context.Context, account *Account) string {
 	if account.ProxyID == nil || f.proxyRepo == nil {
@@ -269,4 +361,51 @@ func extractValidationURL(body string) string {
 		return m
 	}
 	return ""
+}
+
+// mergeAntigravityGeminiQuota keeps Claude and unknown models at the legacy source.
+func mergeAntigravityGeminiQuota(legacy *antigravity.FetchAvailableModelsResponse, legacyRaw map[string]any, gemini *antigravity.FetchAvailableModelsResponse, geminiRaw map[string]any) (*antigravity.FetchAvailableModelsResponse, map[string]any) {
+	if legacy == nil {
+		legacy = &antigravity.FetchAvailableModelsResponse{}
+	}
+	var geminiModels map[string]antigravity.ModelInfo
+	var geminiDeprecated map[string]antigravity.DeprecatedModelInfo
+	if gemini != nil {
+		geminiModels = gemini.Models
+		geminiDeprecated = gemini.DeprecatedModelIDs
+	}
+	merged := &antigravity.FetchAvailableModelsResponse{
+		Models:             mergeAntigravityGeminiEntries(legacy.Models, geminiModels),
+		DeprecatedModelIDs: mergeAntigravityGeminiEntries(legacy.DeprecatedModelIDs, geminiDeprecated),
+	}
+	mergedRaw := make(map[string]any, len(legacyRaw))
+	for key, value := range legacyRaw {
+		mergedRaw[key] = value
+	}
+	for _, field := range []string{"models", "deprecatedModelIds"} {
+		left, leftOK := legacyRaw[field].(map[string]any)
+		right, rightOK := geminiRaw[field].(map[string]any)
+		if leftOK || rightOK {
+			mergedRaw[field] = mergeAntigravityGeminiEntries(left, right)
+		}
+	}
+	return merged, mergedRaw
+}
+
+func mergeAntigravityGeminiEntries[T any](legacy, gemini map[string]T) map[string]T {
+	if legacy == nil && gemini == nil {
+		return nil
+	}
+	merged := make(map[string]T, len(legacy)+len(gemini))
+	for model, info := range legacy {
+		if !isAntigravityGeminiModel(model) {
+			merged[model] = info
+		}
+	}
+	for model, info := range gemini {
+		if isAntigravityGeminiModel(model) {
+			merged[model] = info
+		}
+	}
+	return merged
 }

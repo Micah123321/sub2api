@@ -6,13 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"runtime/debug"
+	"slices"
 	"sort"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/config"
+	"github.com/Wei-Shaw/sub2api/internal/domain"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"golang.org/x/sync/singleflight"
 )
 
 var (
@@ -20,6 +25,11 @@ var (
 	ErrSchedulerFallbackLimited         = errors.New("scheduler db fallback limited")
 	ErrSchedulerGroupLifecycleLeaseBusy = errors.New("scheduler group lifecycle lease busy")
 	ErrSchedulerBucketRebuildBusy       = errors.New("scheduler bucket rebuild busy")
+)
+
+const (
+	// schedulerSharedFallbackTimeout 是合并回源在未配置 db_fallback_timeout_seconds 时的时长上限；合并回源不随单个调用方取消。
+	schedulerSharedFallbackTimeout = 30 * time.Second
 )
 
 const (
@@ -38,6 +48,7 @@ const (
 type batchSeenKey struct {
 	groupID   int64
 	platform  string
+	mode      string
 	lifecycle bool
 }
 
@@ -143,6 +154,9 @@ type SchedulerSnapshotService struct {
 	fullRebuildRequested uint64
 	fullRebuildCompleted uint64
 	fullRebuildLastErr   error
+
+	// fallbackLoads 合并同一 bucket 的并发数据库回源。
+	fallbackLoads singleflight.Group
 }
 
 func NewSchedulerSnapshotService(
@@ -211,43 +225,124 @@ func (s *SchedulerSnapshotService) ListSchedulableAccounts(ctx context.Context, 
 	useMixed := (platform == PlatformAnthropic || platform == PlatformGemini) && !hasForcePlatform
 	mode := s.resolveMode(platform, hasForcePlatform)
 	bucket := s.bucketFor(groupID, platform, mode)
-	var writeToken SchedulerBucketWriteToken
-	canPublish := false
+	if err := ctx.Err(); err != nil {
+		return nil, useMixed, err
+	}
 
 	if s.cache != nil {
-		cached, hit, err := s.cache.GetSnapshot(ctx, bucket)
+		cached, hit, err := s.readSnapshotAccounts(ctx, bucket)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, useMixed, ctxErr
+		}
 		if err != nil {
 			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] cache read failed: bucket=%s err=%v", bucket.String(), err)
 		} else if hit {
-			return derefAccounts(cached), useMixed, nil
-		}
-		token, err := s.cache.CaptureBucketWriteToken(ctx, bucket)
-		if err != nil {
-			if errors.Is(err, ErrSchedulerBucketRetired) || errors.Is(err, ErrSchedulerBucketWriteFenced) {
-				slog.Debug("[Scheduler] cache publish fenced", "bucket", bucket.String())
-			} else {
-				logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] cache publish token failed: bucket=%s err=%v", bucket.String(), err)
-			}
-		} else {
-			writeToken = token
-			canPublish = true
+			return cached, useMixed, nil
 		}
 	}
 
-	if err := s.guardFallback(ctx); err != nil {
-		return nil, useMixed, err
-	}
-
-	fallbackCtx, cancel := s.withFallbackTimeout(ctx)
-	defer cancel()
-
-	accounts, err := s.loadAccountsFromDB(fallbackCtx, bucket, useMixed)
+	accounts, err := s.loadFallbackAccounts(ctx, bucket, useMixed)
 	if err != nil {
 		return nil, useMixed, err
 	}
+	return accounts, useMixed, nil
+}
+
+// readSnapshotAccounts 读取 bucket 快照，只返回当前可调度的账号；缓存实现能直接返回值切片时直接使用该切片。
+// 快照缓存的是配置的账号池，限流、过载、临时不可调度等限时封禁在每次读取时判定，到期无需写入或 outbox 事件。
+func (s *SchedulerSnapshotService) readSnapshotAccounts(ctx context.Context, bucket SchedulerBucket) ([]Account, bool, error) {
+	if reader, ok := s.cache.(schedulerSnapshotValuesReader); ok {
+		accounts, hit, err := reader.GetSnapshotValues(ctx, bucket)
+		if err != nil || !hit {
+			return nil, false, err
+		}
+		// GetSnapshotValues 返回的切片由本次调用独占，可以原地压缩。
+		return compactSchedulableAccounts(accounts), true, nil
+	}
+	cached, hit, err := s.cache.GetSnapshot(ctx, bucket)
+	if err != nil || !hit {
+		return nil, false, err
+	}
+	return derefSchedulableAccounts(cached), true, nil
+}
+
+// loadFallbackAccounts 回源数据库读取 bucket 的账号，取得发布令牌时尽力回写快照。
+// Only callers observing the same valid epoch share a load. Each caller receives
+// a deep copy filtered by current schedulability; shared work has a bounded lifetime.
+func (s *SchedulerSnapshotService) loadFallbackAccounts(ctx context.Context, bucket SchedulerBucket, useMixed bool) ([]Account, error) {
+	var token SchedulerBucketWriteToken
+	if s.cache != nil {
+		captured, err := s.cache.CaptureBucketWriteToken(ctx, bucket)
+		if err == nil {
+			token = captured
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !token.ValidFor(bucket) {
+		// Without a trusted epoch, each caller owns its DB read and cancellation.
+		accounts, err := s.loadAndPublishFallbackWithToken(ctx, bucket, useMixed, token)
+		if err != nil {
+			return nil, err
+		}
+		return compactSchedulableAccounts(accounts), nil
+	}
+	loadCtx := context.WithoutCancel(ctx)
+	key := fmt.Sprintf("%s:%d", bucket.String(), token.Epoch)
+	results := s.fallbackLoads.DoChan(key, func() (result any, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				slog.Error("scheduler db fallback panicked", "bucket", bucket.String(), "panic", recovered, "stack", string(debug.Stack()))
+				result, err = nil, fmt.Errorf("scheduler db fallback panicked: %v", recovered)
+			}
+		}()
+		return s.loadAndPublishFallbackWithToken(loadCtx, bucket, useMixed, token)
+	})
+	select {
+	case result := <-results:
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if result.Err != nil {
+			return nil, result.Err
+		}
+		shared, _ := result.Val.([]Account)
+		return compactSchedulableAccounts(cloneSchedulerAccounts(shared)), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// loadAndPublishFallback 先取发布令牌再读数据库：令牌之后发生的 Retire 会拦下这次回写。
+// 取令牌、读库与回写共用 withSharedFallbackTimeout 的时限。
+func (s *SchedulerSnapshotService) loadAndPublishFallback(ctx context.Context, bucket SchedulerBucket, useMixed bool) ([]Account, error) {
+	ctx, cancel := s.withSharedFallbackTimeout(ctx)
+	defer cancel()
+	var token SchedulerBucketWriteToken
+	if s.cache != nil {
+		token, _ = s.cache.CaptureBucketWriteToken(ctx, bucket)
+	}
+	return s.loadAndPublishFallbackWithToken(ctx, bucket, useMixed, token)
+}
+
+func (s *SchedulerSnapshotService) loadAndPublishFallbackWithToken(ctx context.Context, bucket SchedulerBucket, useMixed bool, writeToken SchedulerBucketWriteToken) ([]Account, error) {
+	ctx, cancel := s.withSharedFallbackTimeout(ctx)
+	defer cancel()
+
+	canPublish := writeToken.ValidFor(bucket)
+
+	if err := s.guardFallback(ctx); err != nil {
+		return nil, err
+	}
+
+	accounts, err := s.loadAccountsFromDB(ctx, bucket, useMixed)
+	if err != nil {
+		return nil, err
+	}
 
 	if s.cache != nil && canPublish {
-		if err := s.cache.SetSnapshot(fallbackCtx, bucket, writeToken, accounts); err != nil {
+		if err := s.cache.SetSnapshot(ctx, bucket, writeToken, accounts); err != nil {
 			if errors.Is(err, ErrSchedulerBucketRetired) || errors.Is(err, ErrSchedulerBucketWriteFenced) {
 				slog.Debug("[Scheduler] cache publish fenced", "bucket", bucket.String())
 			} else {
@@ -256,15 +351,230 @@ func (s *SchedulerSnapshotService) ListSchedulableAccounts(ctx context.Context, 
 		}
 	}
 
-	return accounts, useMixed, nil
+	// 回写与共享结果保留完整的配置池；限时封禁在各调用方读取时按 IsSchedulable 判定（见 loadFallbackAccounts）。
+	return accounts, nil
+}
+
+// schedulerAccountCloner follows the hydrated Account/Group graph, including
+// AccountGroup back-references. Runtime caches are rebuilt by each caller.
+type schedulerAccountCloner struct {
+	accounts map[*Account]*Account
+	groups   map[*Group]*Group
+	proxies  map[*Proxy]*Proxy
+}
+
+func cloneSchedulerAccounts(source []Account) []Account {
+	if source == nil {
+		return nil
+	}
+	result := make([]Account, len(source))
+	c := schedulerAccountCloner{
+		accounts: make(map[*Account]*Account),
+		groups:   make(map[*Group]*Group),
+		proxies:  make(map[*Proxy]*Proxy),
+	}
+	// Register all roots before following edges back into this slice.
+	for i := range source {
+		c.accounts[&source[i]] = &result[i]
+	}
+	for i := range source {
+		c.copyAccount(&result[i], &source[i])
+	}
+	return result
+}
+
+func (c *schedulerAccountCloner) account(source *Account) *Account {
+	if source == nil {
+		return nil
+	}
+	if result, ok := c.accounts[source]; ok {
+		return result
+	}
+	result := new(Account)
+	c.accounts[source] = result
+	c.copyAccount(result, source)
+	return result
+}
+
+func (c *schedulerAccountCloner) copyAccount(result, source *Account) {
+	// Copy persisted fields explicitly; pointer-derived hot-path caches stay zero.
+	*result = Account{
+		ID: source.ID, Name: source.Name, Notes: cloneGroupValuePointer(source.Notes),
+		Platform: source.Platform, Type: source.Type,
+		Credentials:             cloneSchedulerAccountMap(source.Credentials),
+		Extra:                   cloneSchedulerAccountMap(source.Extra),
+		ProxyID:                 cloneGroupValuePointer(source.ProxyID),
+		ProxyFallbackOriginID:   cloneGroupValuePointer(source.ProxyFallbackOriginID),
+		ProxyFallbackOriginName: cloneGroupValuePointer(source.ProxyFallbackOriginName),
+		Concurrency:             source.Concurrency, Priority: source.Priority,
+		RateMultiplier: cloneGroupValuePointer(source.RateMultiplier),
+		LoadFactor:     cloneGroupValuePointer(source.LoadFactor),
+		Status:         source.Status, ErrorMessage: source.ErrorMessage,
+		LastUsedAt: cloneTimePtr(source.LastUsedAt), ExpiresAt: cloneTimePtr(source.ExpiresAt),
+		AutoPauseOnExpired: source.AutoPauseOnExpired,
+		CreatedAt:          source.CreatedAt, UpdatedAt: source.UpdatedAt, Schedulable: source.Schedulable,
+		RateLimitedAt: cloneTimePtr(source.RateLimitedAt), RateLimitResetAt: cloneTimePtr(source.RateLimitResetAt),
+		OverloadUntil:           cloneTimePtr(source.OverloadUntil),
+		TempUnschedulableUntil:  cloneTimePtr(source.TempUnschedulableUntil),
+		TempUnschedulableReason: source.TempUnschedulableReason,
+		SessionWindowStart:      cloneTimePtr(source.SessionWindowStart), SessionWindowEnd: cloneTimePtr(source.SessionWindowEnd),
+		SessionWindowStatus: source.SessionWindowStatus,
+		ParentAccountID:     cloneGroupValuePointer(source.ParentAccountID), QuotaDimension: source.QuotaDimension,
+		GroupIDs: slices.Clone(source.GroupIDs),
+	}
+	result.Proxy = c.proxy(source.Proxy)
+	result.AccountGroups = c.accountGroups(source.AccountGroups)
+	if source.Groups != nil {
+		result.Groups = make([]*Group, len(source.Groups))
+		for i, group := range source.Groups {
+			result.Groups[i] = c.group(group)
+		}
+	}
+}
+
+func (c *schedulerAccountCloner) accountGroups(source []AccountGroup) []AccountGroup {
+	result := slices.Clone(source)
+	for i := range source {
+		result[i].Account = c.account(source[i].Account)
+		result[i].Group = c.group(source[i].Group)
+	}
+	return result
+}
+
+func (c *schedulerAccountCloner) proxy(source *Proxy) *Proxy {
+	if source == nil {
+		return nil
+	}
+	if result, ok := c.proxies[source]; ok {
+		return result
+	}
+	result := *source
+	result.ExpiresAt = cloneTimePtr(source.ExpiresAt)
+	result.BackupProxyID = cloneGroupValuePointer(source.BackupProxyID)
+	c.proxies[source] = &result
+	return &result
+}
+
+func (c *schedulerAccountCloner) group(source *Group) *Group {
+	if source == nil {
+		return nil
+	}
+	if result, ok := c.groups[source]; ok {
+		return result
+	}
+	result := *source
+	c.groups[source] = &result
+	result.DailyLimitUSD = cloneGroupValuePointer(source.DailyLimitUSD)
+	result.WeeklyLimitUSD = cloneGroupValuePointer(source.WeeklyLimitUSD)
+	result.MonthlyLimitUSD = cloneGroupValuePointer(source.MonthlyLimitUSD)
+	result.ImagePrice1K = cloneGroupValuePointer(source.ImagePrice1K)
+	result.ImagePrice2K = cloneGroupValuePointer(source.ImagePrice2K)
+	result.ImagePrice4K = cloneGroupValuePointer(source.ImagePrice4K)
+	result.VideoPrice480P = cloneGroupValuePointer(source.VideoPrice480P)
+	result.VideoPrice720P = cloneGroupValuePointer(source.VideoPrice720P)
+	result.VideoPrice1080P = cloneGroupValuePointer(source.VideoPrice1080P)
+	result.VideoModelPrices = maps.Clone(source.VideoModelPrices)
+	for model, prices := range source.VideoModelPrices {
+		result.VideoModelPrices[model] = maps.Clone(prices)
+	}
+	result.WebSearchPricePerCall = cloneGroupValuePointer(source.WebSearchPricePerCall)
+	result.SearchPricePer1k = cloneGroupValuePointer(source.SearchPricePer1k)
+	result.AudioRealtimePricePerMin = cloneGroupValuePointer(source.AudioRealtimePricePerMin)
+	result.AudioTTSPricePerMillionChars = cloneGroupValuePointer(source.AudioTTSPricePerMillionChars)
+	result.AudioSTTPricePerHour = cloneGroupValuePointer(source.AudioSTTPricePerHour)
+	result.ModelPricing = slices.Clone(source.ModelPricing)
+	for i := range source.ModelPricing {
+		result.ModelPricing[i] = cloneSchedulerModelPricing(source.ModelPricing[i])
+	}
+	result.FallbackGroupID = cloneGroupValuePointer(source.FallbackGroupID)
+	result.FallbackGroupIDOnInvalidRequest = cloneGroupValuePointer(source.FallbackGroupIDOnInvalidRequest)
+	result.ModelRouting = maps.Clone(source.ModelRouting)
+	for model, ids := range source.ModelRouting {
+		result.ModelRouting[model] = slices.Clone(ids)
+	}
+	result.SupportedModelScopes = slices.Clone(source.SupportedModelScopes)
+	result.MessagesDispatchModelConfig = cloneGroupMessagesDispatchModelConfig(source.MessagesDispatchModelConfig)
+	result.ModelAllowlist.Models = slices.Clone(source.ModelAllowlist.Models)
+	result.CodexModelsManifestConfig.AccountIDs = slices.Clone(source.CodexModelsManifestConfig.AccountIDs)
+	result.I18n = maps.Clone(source.I18n)
+	result.ReasoningEffortMappings = slices.Clone(source.ReasoningEffortMappings)
+	result.AccountGroups = c.accountGroups(source.AccountGroups)
+	return &result
+}
+
+func cloneSchedulerModelPricing(source ChannelModelPricing) ChannelModelPricing {
+	result := source.Clone()
+	result.InputPrice = cloneGroupValuePointer(source.InputPrice)
+	result.OutputPrice = cloneGroupValuePointer(source.OutputPrice)
+	result.CacheWritePrice = cloneGroupValuePointer(source.CacheWritePrice)
+	result.CacheWrite1hPrice = cloneGroupValuePointer(source.CacheWrite1hPrice)
+	result.CacheWrite12hPrice = cloneGroupValuePointer(source.CacheWrite12hPrice)
+	result.CacheReadPrice = cloneGroupValuePointer(source.CacheReadPrice)
+	result.FastMultiplier = cloneGroupValuePointer(source.FastMultiplier)
+	result.FlexMultiplier = cloneGroupValuePointer(source.FlexMultiplier)
+	result.ImageInputPrice = cloneGroupValuePointer(source.ImageInputPrice)
+	result.ImageOutputPrice = cloneGroupValuePointer(source.ImageOutputPrice)
+	result.PerRequestPrice = cloneGroupValuePointer(source.PerRequestPrice)
+	for i := range source.Intervals {
+		interval, cloned := &source.Intervals[i], &result.Intervals[i]
+		cloned.MaxTokens = cloneGroupValuePointer(interval.MaxTokens)
+		cloned.InputPrice = cloneGroupValuePointer(interval.InputPrice)
+		cloned.OutputPrice = cloneGroupValuePointer(interval.OutputPrice)
+		cloned.CacheWritePrice = cloneGroupValuePointer(interval.CacheWritePrice)
+		cloned.CacheWrite1hPrice = cloneGroupValuePointer(interval.CacheWrite1hPrice)
+		cloned.CacheWrite12hPrice = cloneGroupValuePointer(interval.CacheWrite12hPrice)
+		cloned.CacheReadPrice = cloneGroupValuePointer(interval.CacheReadPrice)
+		cloned.InputMultiplier = cloneGroupValuePointer(interval.InputMultiplier)
+		cloned.OutputMultiplier = cloneGroupValuePointer(interval.OutputMultiplier)
+		cloned.CacheWriteMultiplier = cloneGroupValuePointer(interval.CacheWriteMultiplier)
+		cloned.CacheReadMultiplier = cloneGroupValuePointer(interval.CacheReadMultiplier)
+		cloned.PerRequestPrice = cloneGroupValuePointer(interval.PerRequestPrice)
+	}
+	return result
+}
+
+func cloneSchedulerAccountMap(source map[string]any) map[string]any {
+	result := maps.Clone(source)
+	for key, value := range source {
+		result[key] = cloneSchedulerAccountValue(value)
+	}
+	return result
+}
+
+func cloneSchedulerAccountValue(source any) any {
+	// Credentials/Extra are repository JSON trees. Also preserve the typed string
+	// containers accepted by Account's mapping and capability helpers.
+	switch value := source.(type) {
+	case map[string]any:
+		return cloneSchedulerAccountMap(value)
+	case []any:
+		result := slices.Clone(value)
+		for i := range value {
+			result[i] = cloneSchedulerAccountValue(value[i])
+		}
+		return result
+	case map[string]string:
+		return maps.Clone(value)
+	case []string:
+		return slices.Clone(value)
+	default:
+		// Scalars (including int64 and json.Number) retain their exact Go type.
+		return value
+	}
 }
 
 func (s *SchedulerSnapshotService) GetAccount(ctx context.Context, accountID int64) (*Account, error) {
 	if accountID <= 0 {
 		return nil, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.cache != nil {
 		account, err := s.cache.GetAccount(ctx, accountID)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		if err != nil {
 			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] account cache read failed: id=%d err=%v", accountID, err)
 		} else if account != nil {
@@ -286,6 +596,17 @@ func (s *SchedulerSnapshotService) GetGroupByID(ctx context.Context, groupID int
 		return nil, nil
 	}
 	return s.groupRepo.GetByID(ctx, groupID)
+}
+
+// GetGroupByIDLite 获取分组配置但不加载账号计数聚合。
+// 利润门只需要平台、倍率、利润与高峰字段，GetByID 附带的那条账号计数聚合
+// 查询纯属浪费——composite / 模型路由 / fallback 每次装门都要付一次，WS 更是
+// 每个 turn 一次，且发生在「是否启用利润控制」判定之前。
+func (s *SchedulerSnapshotService) GetGroupByIDLite(ctx context.Context, groupID int64) (*Group, error) {
+	if s.groupRepo == nil {
+		return nil, nil
+	}
+	return s.groupRepo.GetByIDLite(ctx, groupID)
 }
 
 // UpdateAccountInCache 立即更新 Redis 中单个账号的数据（用于模型限流后立即生效）
@@ -349,67 +670,88 @@ func (s *SchedulerSnapshotService) pollOutbox() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
+	lease, acquired, err := s.outboxRepo.TryAcquirePollLock(ctx)
+	if err != nil {
+		logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox poll lock failed: %v", err)
+		return
+	}
+	if !acquired {
+		return
+	}
+	defer lease.Release()
+
 	watermark, err := s.cache.GetOutboxWatermark(ctx)
 	if err != nil {
 		logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox watermark read failed: %v", err)
-		return
+		watermark = 0
 	}
-
-	events, err := s.outboxRepo.ListAfterAndReleaseDedup(ctx, watermark, 200)
+	events, err := s.outboxRepo.ListPending(ctx, 200)
 	if err != nil {
 		logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox poll failed: %v", err)
 		return
 	}
 	if len(events) == 0 {
-		// The outbox query itself proves there is no event after the watermark.
-		// Clear degraded/retry state without adding two more repository queries to
-		// the healthy one-second poll path.
 		s.clearOutboxDegradedEpisode()
 		return
 	}
 
-	seen := make(map[batchSeenKey]struct{})
-	for _, event := range events {
-		eventCtx, cancel := context.WithTimeout(context.Background(), outboxEventTimeout)
-		err := s.handleOutboxEvent(eventCtx, event, seen)
-		cancel()
-		if err != nil {
-			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox handle failed: id=%d type=%s err=%v", event.ID, event.EventType, err)
+	membershipBuckets, err := s.prepareMembershipEvents(ctx, events)
+	if err != nil {
+		logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox membership payload failed: %v", err)
+		return
+	}
+	if len(membershipBuckets) > 0 {
+		invalidator, ok := s.cache.(SchedulerGroupSnapshotInvalidator)
+		if !ok {
+			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox membership pre-invalidation unavailable: buckets=%d", len(membershipBuckets))
+			return
+		}
+		if err := invalidator.InvalidateGroupSnapshots(ctx, membershipBuckets); err != nil {
+			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox membership pre-invalidation failed: buckets=%d err=%v", len(membershipBuckets), err)
 			return
 		}
 	}
 
-	lastID := events[len(events)-1].ID
-	var wmErr error
-	for i := range 3 {
-		wmCtx, wmCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		wmErr = s.cache.SetOutboxWatermark(wmCtx, lastID)
-		wmCancel()
-		if wmErr == nil {
-			break
+	seen := make(map[batchSeenKey]struct{})
+	lastID := watermark
+	for _, event := range events {
+		eventCtx, eventCancel := context.WithTimeout(context.Background(), outboxEventTimeout)
+		handleErr := s.handleOutboxEvent(eventCtx, event, seen)
+		eventCancel()
+		if handleErr != nil {
+			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox handle failed: id=%d type=%s err=%v", event.ID, event.EventType, handleErr)
+			return
 		}
-		if i < 2 {
-			time.Sleep(200 * time.Millisecond)
-		}
-	}
-	if wmErr != nil {
-		logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox watermark write failed: %v", wmErr)
-		return
-	}
-	s.cleanupConsumedOutbox(lastID)
 
-	// 只有 watermark 成功推进后，当前批次才算已消费。延迟必须按下一条待消费事件计算，
-	// 否则本批次处理越慢，越容易误触发一次更慢的全量重建，形成正反馈。
+		ackCtx, ackCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ackErr := s.outboxRepo.Ack(ackCtx, event.ID)
+		ackCancel()
+		if ackErr != nil {
+			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox ack failed: id=%d type=%s err=%v", event.ID, event.EventType, ackErr)
+			return
+		}
+		if event.ID > lastID {
+			lastID = event.ID
+		}
+	}
+	if lastID > watermark {
+		wmCtx, wmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		if wmErr := s.cache.SetOutboxWatermark(wmCtx, lastID); wmErr != nil {
+			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox watermark write failed: %v", wmErr)
+		}
+		wmCancel()
+	}
+
+	s.cleanupConsumedOutbox()
 	lagCtx, lagCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	s.checkOutboxLag(lagCtx, lastID)
 	lagCancel()
 }
 
-func (s *SchedulerSnapshotService) cleanupConsumedOutbox(watermark int64) {
-	if s == nil || s.outboxRepo == nil || watermark <= 0 {
+func (s *SchedulerSnapshotService) cleanupConsumedOutbox() {
+	if s == nil || s.outboxRepo == nil {
 		return
 	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
@@ -424,9 +766,9 @@ func (s *SchedulerSnapshotService) cleanupConsumedOutbox(watermark int64) {
 	defer lease.Release()
 
 	for {
-		deleted, err := s.outboxRepo.DeleteConsumedUpTo(ctx, watermark, schedulerOutboxCleanupBatch)
+		deleted, err := s.outboxRepo.DeleteProcessed(ctx, schedulerOutboxCleanupBatch)
 		if err != nil {
-			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox cleanup failed: watermark=%d err=%v", watermark, err)
+			logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox cleanup failed: err=%v", err)
 			return
 		}
 		if deleted == 0 || deleted < schedulerOutboxCleanupBatch {
@@ -442,8 +784,16 @@ func (s *SchedulerSnapshotService) handleOutboxEvent(ctx context.Context, event 
 	case SchedulerOutboxEventAccountBulkChanged:
 		return s.handleBulkAccountEvent(ctx, event.Payload, seen)
 	case SchedulerOutboxEventAccountGroupsChanged:
+		if _, present := event.Payload["scheduler_buckets"]; present {
+			return s.handleSchedulerMembershipEvent(ctx, event, seen)
+		}
 		return s.handleAccountEvent(ctx, event.AccountID, event.Payload, seen)
 	case SchedulerOutboxEventAccountChanged:
+		if event.Payload != nil {
+			if _, present := event.Payload["scheduler_buckets"]; present {
+				return s.handleSchedulerMembershipEvent(ctx, event, seen)
+			}
+		}
 		return s.handleAccountEvent(ctx, event.AccountID, event.Payload, seen)
 	case SchedulerOutboxEventGroupChanged:
 		return s.handleGroupEvent(ctx, event.GroupID, seen)
@@ -509,7 +859,7 @@ func (s *SchedulerSnapshotService) handleBulkAccountEvent(ctx context.Context, p
 		return nil
 	}
 
-	preloadGroupIDs := parseInt64Slice(payload["group_ids"])
+	preloadGroupIDs := parseGroupIDSlice(payload["group_ids"])
 	accounts, err := s.accountRepo.GetByIDs(ctx, ids)
 	if err != nil {
 		return err
@@ -558,9 +908,9 @@ func (s *SchedulerSnapshotService) handleBulkAccountEvent(ctx context.Context, p
 		rebuildGroupIDs = append(rebuildGroupIDs, gid)
 	}
 
-	// 缺失账户无法确定原平台，保留五平台重建以避免遗留旧快照。
+	// 缺失账户无法确定原平台，保留全平台重建以避免遗留旧快照。
 	if !allAccountsFound {
-		return s.rebuildByGroupIDs(ctx, rebuildGroupIDs, "account_bulk_change", seen)
+		return s.rebuildByGroupIDsStrict(ctx, rebuildGroupIDs, "account_bulk_change", seen)
 	}
 
 	platformGroupSets := make(map[string]map[int64]struct{}, len(accounts))
@@ -579,16 +929,16 @@ func (s *SchedulerSnapshotService) handleBulkAccountEvent(ctx context.Context, p
 			continue
 		}
 		accountGroupIDs := s.normalizeGroupIDs(account.GroupIDs)
-		switch account.Platform {
-		case PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformGrok:
+		switch {
+		case account.Platform != PlatformAntigravity && isConcreteRequestPlatform(account.Platform):
 			addPlatformGroups(account.Platform, accountGroupIDs)
-		case PlatformAntigravity:
+		case account.Platform == PlatformAntigravity:
 			// 批量更新可能刚关闭 mixed_scheduling，仍需清理两个兼容平台的旧快照。
 			addPlatformGroups(PlatformAntigravity, accountGroupIDs)
 			addPlatformGroups(PlatformAnthropic, accountGroupIDs)
 			addPlatformGroups(PlatformGemini, accountGroupIDs)
 		default:
-			return s.rebuildByGroupIDs(ctx, rebuildGroupIDs, "account_bulk_change", seen)
+			return s.rebuildByGroupIDsStrict(ctx, rebuildGroupIDs, "account_bulk_change", seen)
 		}
 	}
 
@@ -617,7 +967,7 @@ func (s *SchedulerSnapshotService) handleBulkAccountEvent(ctx context.Context, p
 		sort.Slice(platformGroupIDs, func(i, j int) bool { return platformGroupIDs[i] < platformGroupIDs[j] })
 		buckets = append(buckets, s.bucketsForPlatform(platform, platformGroupIDs, seen)...)
 	}
-	return s.rebuildBuckets(ctx, buckets, "account_bulk_change")
+	return s.rebuildBucketsStrict(ctx, buckets, "account_bulk_change")
 }
 
 func (s *SchedulerSnapshotService) handleAccountEvent(ctx context.Context, accountID *int64, payload map[string]any, seen map[batchSeenKey]struct{}) error {
@@ -630,7 +980,7 @@ func (s *SchedulerSnapshotService) handleAccountEvent(ctx context.Context, accou
 
 	var groupIDs []int64
 	if payload != nil {
-		groupIDs = parseInt64Slice(payload["group_ids"])
+		groupIDs = parseGroupIDSlice(payload["group_ids"])
 	}
 
 	account, err := s.accountRepo.GetByID(ctx, *accountID)
@@ -641,7 +991,7 @@ func (s *SchedulerSnapshotService) handleAccountEvent(ctx context.Context, accou
 					return err
 				}
 			}
-			return s.rebuildByGroupIDs(ctx, groupIDs, "account_miss", seen)
+			return s.rebuildByGroupIDsStrict(ctx, groupIDs, "account_miss", seen)
 		}
 		return err
 	}
@@ -653,7 +1003,7 @@ func (s *SchedulerSnapshotService) handleAccountEvent(ctx context.Context, accou
 	if len(groupIDs) == 0 {
 		groupIDs = account.GroupIDs
 	}
-	return s.rebuildByAccount(ctx, account, groupIDs, "account_change", seen)
+	return s.rebuildByAccountStrict(ctx, account, groupIDs, "account_change", seen)
 }
 
 func (s *SchedulerSnapshotService) handleGroupEvent(ctx context.Context, groupID *int64, seen map[batchSeenKey]struct{}) error {
@@ -773,30 +1123,18 @@ func markGroupLifecycleSeen(seen map[batchSeenKey]struct{}, groupID int64) {
 		return
 	}
 	seen[batchSeenKey{groupID: groupID, lifecycle: true}] = struct{}{}
-	for _, platform := range schedulerSnapshotPlatforms() {
-		seen[batchSeenKey{groupID: groupID, platform: platform}] = struct{}{}
+	for _, bucket := range schedulerBucketsForGroup(groupID) {
+		seen[batchSeenKey{groupID: bucket.GroupID, platform: bucket.Platform, mode: bucket.Mode}] = struct{}{}
 	}
 }
 
 func (s *SchedulerSnapshotService) rebuildByAccount(ctx context.Context, account *Account, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}) error {
-	if account == nil {
-		return nil
-	}
-	groupIDs = s.normalizeGroupIDs(groupIDs)
-	if len(groupIDs) == 0 {
-		return nil
-	}
-
-	buckets := s.bucketsForPlatform(account.Platform, groupIDs, seen)
-	if account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled() {
-		buckets = append(buckets, s.bucketsForPlatform(PlatformAnthropic, groupIDs, seen)...)
-		buckets = append(buckets, s.bucketsForPlatform(PlatformGemini, groupIDs, seen)...)
-	}
-	return s.rebuildBuckets(ctx, buckets, reason)
+	return s.rebuildByAccountWithPolicy(ctx, account, groupIDs, reason, seen, false)
 }
 
-func schedulerSnapshotPlatforms() [5]string {
-	return [5]string{PlatformAnthropic, PlatformGemini, PlatformOpenAI, PlatformAntigravity, PlatformGrok}
+// schedulerSnapshotPlatforms 返回需要维护调度快照的全部具体平台（平台清单）。
+func schedulerSnapshotPlatforms() []string {
+	return domain.CompositePrecedencePlatformIDs()
 }
 
 // 生命周期辅助函数有意排除 group0；full rebuild 构造 group0 canonical 集时必须显式调用 canonical helper。
@@ -807,9 +1145,21 @@ func schedulerBucketsForGroup(groupID int64) []SchedulerBucket {
 	return schedulerCanonicalBuckets(groupID)
 }
 
-func schedulerCanonicalBuckets(groupID int64) []SchedulerBucket {
-	buckets := make([]SchedulerBucket, 0, 12)
+func schedulerCanonicalBucketCount() int {
+	count := 0
 	for _, platform := range schedulerSnapshotPlatforms() {
+		count += 2
+		if platform == PlatformAnthropic || platform == PlatformGemini {
+			count++
+		}
+	}
+	return count
+}
+
+func schedulerCanonicalBuckets(groupID int64) []SchedulerBucket {
+	platforms := schedulerSnapshotPlatforms()
+	buckets := make([]SchedulerBucket, 0, len(platforms)*2+2)
+	for _, platform := range platforms {
 		buckets = append(buckets,
 			SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeSingle},
 			SchedulerBucket{GroupID: groupID, Platform: platform, Mode: SchedulerModeForced},
@@ -822,15 +1172,7 @@ func schedulerCanonicalBuckets(groupID int64) []SchedulerBucket {
 }
 
 func (s *SchedulerSnapshotService) rebuildByGroupIDs(ctx context.Context, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}) error {
-	groupIDs = s.normalizeGroupIDs(groupIDs)
-	if len(groupIDs) == 0 {
-		return nil
-	}
-	buckets := make([]SchedulerBucket, 0, len(groupIDs)*12)
-	for _, platform := range schedulerSnapshotPlatforms() {
-		buckets = append(buckets, s.bucketsForPlatform(platform, groupIDs, seen)...)
-	}
-	return s.rebuildBuckets(ctx, buckets, reason)
+	return s.rebuildByGroupIDsWithPolicy(ctx, groupIDs, reason, seen, false)
 }
 
 func (s *SchedulerSnapshotService) bucketsForPlatform(platform string, groupIDs []int64, seen map[batchSeenKey]struct{}) []SchedulerBucket {
@@ -839,21 +1181,19 @@ func (s *SchedulerSnapshotService) bucketsForPlatform(platform string, groupIDs 
 	}
 	buckets := make([]SchedulerBucket, 0, len(groupIDs)*3)
 	for _, gid := range groupIDs {
-		// Within a single poll batch, skip (groupID, platform) pairs that were
-		// already rebuilt. The first rebuild loads fresh DB data for all accounts
-		// in the group, so subsequent rebuilds for the same group+platform within
-		// the same batch are redundant.
-		if seen != nil {
-			key := batchSeenKey{groupID: gid, platform: platform}
-			if _, exists := seen[key]; exists {
-				continue
-			}
-			seen[key] = struct{}{}
-		}
-		buckets = append(buckets, SchedulerBucket{GroupID: gid, Platform: platform, Mode: SchedulerModeSingle})
-		buckets = append(buckets, SchedulerBucket{GroupID: gid, Platform: platform, Mode: SchedulerModeForced})
+		modes := []string{SchedulerModeSingle, SchedulerModeForced}
 		if platform == PlatformAnthropic || platform == PlatformGemini {
-			buckets = append(buckets, SchedulerBucket{GroupID: gid, Platform: platform, Mode: SchedulerModeMixed})
+			modes = append(modes, SchedulerModeMixed)
+		}
+		for _, mode := range modes {
+			key := batchSeenKey{groupID: gid, platform: platform, mode: mode}
+			if seen != nil {
+				if _, exists := seen[key]; exists {
+					continue
+				}
+				seen[key] = struct{}{}
+			}
+			buckets = append(buckets, SchedulerBucket{GroupID: gid, Platform: platform, Mode: mode})
 		}
 	}
 	return buckets
@@ -1246,7 +1586,7 @@ func (s *SchedulerSnapshotService) checkOutboxLag(ctx context.Context, watermark
 		return
 	}
 	now := time.Now()
-	oldestCreatedAt, ok, err := s.outboxRepo.FirstCreatedAtAfter(ctx, watermark)
+	oldestCreatedAt, ok, err := s.outboxRepo.FirstPendingCreatedAt(ctx)
 	if err != nil {
 		logger.LegacyPrintf("service.scheduler_snapshot", "[Scheduler] outbox pending event read failed: %v", err)
 		return
@@ -1429,42 +1769,28 @@ func (s *SchedulerSnapshotService) loadAccountsFromDB(ctx context.Context, bucke
 	if s.accountRepo == nil {
 		return nil, ErrSchedulerCacheNotReady
 	}
-	groupID := bucket.GroupID
-	if s.isRunModeSimple() {
-		groupID = 0
+	var groupID *int64
+	if !s.isRunModeSimple() && bucket.GroupID > 0 {
+		groupID = &bucket.GroupID
 	}
-
+	platforms := []string{bucket.Platform}
 	if useMixed {
-		platforms := []string{bucket.Platform, PlatformAntigravity}
-		var accounts []Account
-		var err error
-		if groupID > 0 {
-			accounts, err = s.accountRepo.ListSchedulableByGroupIDAndPlatforms(ctx, groupID, platforms)
-		} else if s.isRunModeSimple() {
-			accounts, err = s.accountRepo.ListSchedulableByPlatforms(ctx, platforms)
-		} else {
-			accounts, err = s.accountRepo.ListSchedulableUngroupedByPlatforms(ctx, platforms)
-		}
-		if err != nil {
-			return nil, err
-		}
-		filtered := make([]Account, 0, len(accounts))
-		for _, acc := range accounts {
-			if acc.Platform == PlatformAntigravity && !acc.IsMixedSchedulingEnabled() {
-				continue
-			}
-			filtered = append(filtered, acc)
-		}
-		return filtered, nil
+		platforms = append(platforms, PlatformAntigravity)
 	}
-
-	if groupID > 0 {
-		return s.accountRepo.ListSchedulableByGroupIDAndPlatform(ctx, groupID, bucket.Platform)
+	// Cache the configured pool, as model availability does. Time-based blocks
+	// must be checked on each read so expiry needs no write or outbox event.
+	accounts, err := s.accountRepo.ListModelAvailabilityCandidates(ctx, groupID, platforms, s.isRunModeSimple())
+	if err != nil || !useMixed {
+		return accounts, err
 	}
-	if s.isRunModeSimple() {
-		return s.accountRepo.ListSchedulableByPlatform(ctx, bucket.Platform)
+	filtered := make([]Account, 0, len(accounts))
+	for _, acc := range accounts {
+		if acc.Platform == PlatformAntigravity && !acc.IsMixedSchedulingEnabled() {
+			continue
+		}
+		filtered = append(filtered, acc)
 	}
-	return s.accountRepo.ListSchedulableUngroupedByPlatform(ctx, bucket.Platform)
+	return filtered, nil
 }
 
 func (s *SchedulerSnapshotService) loadAccountsForRebuild(
@@ -1571,6 +1897,15 @@ func (s *SchedulerSnapshotService) withFallbackTimeout(ctx context.Context) (con
 	return context.WithTimeout(ctx, timeout)
 }
 
+// withSharedFallbackTimeout 为合并回源设置时长上限：db_fallback_timeout_seconds 为正时取该值，否则取 schedulerSharedFallbackTimeout。
+func (s *SchedulerSnapshotService) withSharedFallbackTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := schedulerSharedFallbackTimeout
+	if s.cfg != nil && s.cfg.Gateway.Scheduling.DbFallbackTimeoutSeconds > 0 {
+		timeout = time.Duration(s.cfg.Gateway.Scheduling.DbFallbackTimeoutSeconds) * time.Second
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
 func (s *SchedulerSnapshotService) isRunModeSimple() bool {
 	return s.cfg != nil && s.cfg.RunMode == config.RunModeSimple
 }
@@ -1611,13 +1946,25 @@ func dedupeBuckets(in []SchedulerBucket) []SchedulerBucket {
 	return out
 }
 
-func derefAccounts(accounts []*Account) []Account {
+// compactSchedulableAccounts 原地保留当前可调度的账号；accounts 必须由调用方独占。
+func compactSchedulableAccounts(accounts []Account) []Account {
+	out := accounts[:0]
+	for i := range accounts {
+		if accounts[i].IsSchedulable() {
+			out = append(out, accounts[i])
+		}
+	}
+	clear(accounts[len(out):])
+	return out
+}
+
+func derefSchedulableAccounts(accounts []*Account) []Account {
 	if len(accounts) == 0 {
 		return []Account{}
 	}
 	out := make([]Account, 0, len(accounts))
 	for _, account := range accounts {
-		if account == nil {
+		if account == nil || !account.IsSchedulable() {
 			continue
 		}
 		out = append(out, *account)
@@ -1635,6 +1982,349 @@ func parseInt64Slice(value any) []int64 {
 		if v, ok := toInt64(item); ok && v > 0 {
 			out = append(out, v)
 		}
+	}
+	return out
+}
+
+func (s *SchedulerSnapshotService) GetAccounts(ctx context.Context, ids []int64) (map[int64]*Account, error) {
+	result := make(map[int64]*Account, len(ids))
+	unique := make([]int64, 0, len(ids))
+	seen := make(map[int64]bool, len(ids))
+	for _, id := range ids {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			unique = append(unique, id)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	if len(unique) == 0 {
+		return result, nil
+	}
+	if cache, ok := s.cache.(SchedulerAccountBatchReader); ok {
+		cached, _ := cache.GetAccounts(ctx, unique)
+		for _, id := range unique {
+			if cached[id] != nil {
+				result[id] = cached[id]
+			}
+		}
+	}
+	missing := make([]int64, 0, len(unique))
+	for _, id := range unique {
+		if result[id] == nil {
+			missing = append(missing, id)
+		}
+	}
+	if len(missing) == 0 {
+		return result, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
+	// Parent credential checks already fall back to the repository independently
+	// of the pool snapshot fallback switch; batching preserves that behavior.
+	if s.accountRepo == nil {
+		return result, ErrSchedulerCacheNotReady
+	}
+	fallbackCtx, cancel := s.withFallbackTimeout(ctx)
+	defer cancel()
+	accounts, err := s.accountRepo.GetByIDs(fallbackCtx, missing)
+	for _, account := range accounts {
+		if account != nil {
+			result[account.ID] = account
+		}
+	}
+	return result, err
+}
+
+func (s *SchedulerSnapshotService) prepareMembershipEvents(ctx context.Context, events []SchedulerOutboxEvent) ([]SchedulerBucket, error) {
+	// Resolve legacy account metadata in one query before invalidating any bucket.
+	// Serial GetByID calls can exhaust the poll deadline before the first Ack.
+	ids := make([]int64, 0, len(events))
+	seenIDs := make(map[int64]bool)
+	for _, event := range events {
+		if event.EventType != SchedulerOutboxEventAccountChanged && event.EventType != SchedulerOutboxEventAccountGroupsChanged {
+			continue
+		}
+		_, present, err := schedulerBucketsFromPayload(event.Payload)
+		if err != nil {
+			return nil, fmt.Errorf("event %d: %w", event.ID, err)
+		}
+		if !present && event.AccountID != nil && *event.AccountID > 0 && !seenIDs[*event.AccountID] {
+			seenIDs[*event.AccountID] = true
+			ids = append(ids, *event.AccountID)
+		}
+	}
+	accounts := make(map[int64]*Account, len(ids))
+	if len(ids) > 0 && s.accountRepo != nil {
+		loaded, err := s.accountRepo.GetByIDs(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		for _, account := range loaded {
+			if account != nil {
+				accounts[account.ID] = account
+			}
+		}
+	}
+	var buckets []SchedulerBucket
+	for i, event := range events {
+		if event.EventType != SchedulerOutboxEventAccountChanged && event.EventType != SchedulerOutboxEventAccountGroupsChanged {
+			continue
+		}
+		parsed, present, _ := schedulerBucketsFromPayload(event.Payload)
+		if present {
+			buckets = append(buckets, parsed...)
+			continue
+		}
+		groupIDs := parseGroupIDSlice(event.Payload["group_ids"])
+		var account *Account
+		if event.AccountID != nil {
+			account = accounts[*event.AccountID]
+		}
+		if account != nil {
+			groupIDs = append(groupIDs, account.GroupIDs...)
+		}
+		groupIDs = uniqueNonNegativeGroupIDs(append(groupIDs, 0))
+		var legacyBuckets []SchedulerBucket
+		if event.EventType == SchedulerOutboxEventAccountChanged && account != nil {
+			legacyBuckets = schedulerAccountChangeBuckets(account, groupIDs)
+		} else {
+			// Old membership events and deleted accounts lack their former platform.
+			// Only this compatibility path needs every platform in the affected groups.
+			for _, groupID := range groupIDs {
+				legacyBuckets = append(legacyBuckets, schedulerCanonicalBuckets(groupID)...)
+			}
+		}
+		payload := make(map[string]any, len(event.Payload)+1)
+		maps.Copy(payload, event.Payload)
+		keys := make([]string, 0, len(legacyBuckets))
+		for _, bucket := range legacyBuckets {
+			keys = append(keys, bucket.String())
+		}
+		payload["scheduler_buckets"] = keys
+		events[i].Payload = payload
+		buckets = append(buckets, legacyBuckets...)
+	}
+	return dedupeBuckets(buckets), nil
+}
+
+func schedulerAccountChangeBuckets(account *Account, groupIDs []int64) []SchedulerBucket {
+	var buckets []SchedulerBucket
+	for _, groupID := range groupIDs {
+		buckets = append(buckets,
+			SchedulerBucket{GroupID: groupID, Platform: account.Platform, Mode: SchedulerModeSingle},
+			SchedulerBucket{GroupID: groupID, Platform: account.Platform, Mode: SchedulerModeForced})
+		if account.Platform == PlatformAnthropic || account.Platform == PlatformGemini {
+			buckets = append(buckets, SchedulerBucket{GroupID: groupID, Platform: account.Platform, Mode: SchedulerModeMixed})
+		}
+		if account.IsMixedSchedulingEnabled() {
+			buckets = append(buckets,
+				SchedulerBucket{GroupID: groupID, Platform: PlatformAnthropic, Mode: SchedulerModeMixed},
+				SchedulerBucket{GroupID: groupID, Platform: PlatformGemini, Mode: SchedulerModeMixed})
+		}
+	}
+	return dedupeBuckets(buckets)
+}
+
+func schedulerBucketsFromPayload(payload map[string]any) ([]SchedulerBucket, bool, error) {
+	if payload == nil {
+		return nil, false, nil
+	}
+	raw, present := payload["scheduler_buckets"]
+	if !present {
+		return nil, false, nil
+	}
+	var values []string
+	switch items := raw.(type) {
+	case []string:
+		values = items
+	case []any:
+		values = make([]string, 0, len(items))
+		for _, item := range items {
+			value, ok := item.(string)
+			if !ok {
+				return nil, true, fmt.Errorf("scheduler_buckets contains %T", item)
+			}
+			values = append(values, value)
+		}
+	default:
+		return nil, true, fmt.Errorf("scheduler_buckets has type %T", raw)
+	}
+	buckets := make([]SchedulerBucket, 0, len(values))
+	for _, value := range values {
+		bucket, ok := ParseSchedulerBucket(value)
+		if !ok || bucket.GroupID < 0 || !validSchedulerMembershipBucket(bucket) {
+			return nil, true, fmt.Errorf("invalid scheduler bucket %q", value)
+		}
+		buckets = append(buckets, bucket)
+	}
+	return dedupeBuckets(buckets), true, nil
+}
+
+func validSchedulerMembershipBucket(bucket SchedulerBucket) bool {
+	platformOK := false
+	for _, platform := range schedulerSnapshotPlatforms() {
+		if platform == bucket.Platform {
+			platformOK = true
+			break
+		}
+	}
+	if !platformOK {
+		return false
+	}
+	if bucket.Mode == SchedulerModeSingle || bucket.Mode == SchedulerModeForced {
+		return true
+	}
+	return bucket.Mode == SchedulerModeMixed && (bucket.Platform == PlatformAnthropic || bucket.Platform == PlatformGemini)
+}
+
+func (s *SchedulerSnapshotService) handleSchedulerMembershipEvent(ctx context.Context, event SchedulerOutboxEvent, seen map[batchSeenKey]struct{}) error {
+	buckets, present, err := schedulerBucketsFromPayload(event.Payload)
+	if err != nil {
+		return err
+	}
+	if !present {
+		return s.handleAccountEvent(ctx, event.AccountID, event.Payload, seen)
+	}
+	if event.AccountID != nil && *event.AccountID > 0 && s.accountRepo != nil {
+		account, getErr := s.accountRepo.GetByID(ctx, *event.AccountID)
+		if errors.Is(getErr, ErrAccountNotFound) {
+			if s.cache != nil {
+				if err := s.cache.DeleteAccount(ctx, *event.AccountID); err != nil {
+					return err
+				}
+			}
+		} else if getErr != nil {
+			return getErr
+		} else if s.cache != nil {
+			if err := s.cache.SetAccount(ctx, account); err != nil {
+				return err
+			}
+		}
+	}
+	pending := make([]SchedulerBucket, 0, len(buckets))
+	for _, bucket := range buckets {
+		key := batchSeenKey{groupID: bucket.GroupID, platform: bucket.Platform, mode: bucket.Mode}
+		if _, alreadyRebuilt := seen[key]; alreadyRebuilt {
+			continue
+		}
+		pending = append(pending, bucket)
+	}
+	if err := s.rebuildBucketsStrict(ctx, pending, "account_membership_change"); err != nil {
+		return err
+	}
+	for _, bucket := range pending {
+		seen[batchSeenKey{groupID: bucket.GroupID, platform: bucket.Platform, mode: bucket.Mode}] = struct{}{}
+	}
+	return nil
+}
+
+func (s *SchedulerSnapshotService) rebuildByAccountStrict(ctx context.Context, account *Account, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}) error {
+	return s.rebuildByAccountWithPolicy(ctx, account, groupIDs, reason, seen, true)
+}
+
+func (s *SchedulerSnapshotService) rebuildByAccountWithPolicy(ctx context.Context, account *Account, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}, strict bool) error {
+	if account == nil {
+		return nil
+	}
+	groupIDs = s.normalizeGroupIDs(groupIDs)
+	if len(groupIDs) == 0 {
+		return nil
+	}
+	buckets := s.bucketsForPlatform(account.Platform, groupIDs, seen)
+	if account.Platform == PlatformAntigravity && account.IsMixedSchedulingEnabled() {
+		buckets = append(buckets, s.bucketsForPlatform(PlatformAnthropic, groupIDs, seen)...)
+		buckets = append(buckets, s.bucketsForPlatform(PlatformGemini, groupIDs, seen)...)
+	}
+	if strict {
+		return s.rebuildBucketsStrict(ctx, buckets, reason)
+	}
+	return s.rebuildBuckets(ctx, buckets, reason)
+}
+
+func (s *SchedulerSnapshotService) rebuildByGroupIDsStrict(ctx context.Context, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}) error {
+	return s.rebuildByGroupIDsWithPolicy(ctx, groupIDs, reason, seen, true)
+}
+
+func (s *SchedulerSnapshotService) rebuildByGroupIDsWithPolicy(ctx context.Context, groupIDs []int64, reason string, seen map[batchSeenKey]struct{}, strict bool) error {
+	groupIDs = s.normalizeGroupIDs(groupIDs)
+	if len(groupIDs) == 0 {
+		return nil
+	}
+	buckets := make([]SchedulerBucket, 0, len(groupIDs)*schedulerCanonicalBucketCount())
+	for _, platform := range schedulerSnapshotPlatforms() {
+		buckets = append(buckets, s.bucketsForPlatform(platform, groupIDs, seen)...)
+	}
+	if strict {
+		return s.rebuildBucketsStrict(ctx, buckets, reason)
+	}
+	return s.rebuildBuckets(ctx, buckets, reason)
+}
+
+func (s *SchedulerSnapshotService) rebuildBucketsStrict(ctx context.Context, buckets []SchedulerBucket, reason string) error {
+	tasks, err := s.prepareStrictBucketWriteTasks(ctx, buckets)
+	if err != nil {
+		return err
+	}
+	queries := newSchedulerAccountQueryCache(tasks)
+	return s.rebuildPreparedBucketTasks(ctx, tasks, reason, true, queries)
+}
+
+func (s *SchedulerSnapshotService) prepareStrictBucketWriteTasks(ctx context.Context, buckets []SchedulerBucket) ([]schedulerBucketWriteTask, error) {
+	if s.cache == nil {
+		return nil, ErrSchedulerCacheNotReady
+	}
+	tasks := make([]schedulerBucketWriteTask, 0, len(buckets))
+	for _, bucket := range dedupeBuckets(buckets) {
+		token, err := s.cache.CaptureBucketWriteToken(ctx, bucket)
+		if errors.Is(err, ErrSchedulerBucketRetired) {
+			// Capture confirmed this exact bucket is retired; replay must not reopen it.
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, schedulerBucketWriteTask{bucket: bucket, token: token})
+	}
+	return tasks, nil
+}
+
+func parseGroupIDSlice(value any) []int64 {
+	var items []any
+	switch raw := value.(type) {
+	case []any:
+		items = raw
+	case []int64:
+		items = make([]any, len(raw))
+		for i := range raw {
+			items[i] = raw[i]
+		}
+	default:
+		return nil
+	}
+	groupIDs := make([]int64, 0, len(items))
+	for _, item := range items {
+		if groupID, ok := toInt64(item); ok && groupID >= 0 {
+			groupIDs = append(groupIDs, groupID)
+		}
+	}
+	return uniqueNonNegativeGroupIDs(groupIDs)
+}
+
+func uniqueNonNegativeGroupIDs(groupIDs []int64) []int64 {
+	seen := make(map[int64]struct{}, len(groupIDs))
+	out := make([]int64, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		if groupID < 0 {
+			continue
+		}
+		if _, exists := seen[groupID]; exists {
+			continue
+		}
+		seen[groupID] = struct{}{}
+		out = append(out, groupID)
 	}
 	return out
 }

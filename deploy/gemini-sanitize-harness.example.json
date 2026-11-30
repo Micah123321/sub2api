@@ -1,0 +1,10 @@
+{
+  "mode": "off",
+  "presets": [
+    "claude-code-identity",
+    "claude-code-harness",
+    "dsh-identity",
+    "codex-identity"
+  ],
+  "rules": []
+}

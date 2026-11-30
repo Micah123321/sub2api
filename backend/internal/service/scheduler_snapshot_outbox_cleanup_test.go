@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"sort"
 	"sync"
 	"testing"
 	"time"
@@ -15,9 +17,381 @@ type outboxCleanupCache struct {
 	watermark       int64
 	setWatermarks   []int64
 	updateErr       error
+	invalidateErr   error
 	listBucketErr   error
 	listBuckets     []SchedulerBucket
 	listBucketCalls int
+	invalidated     [][]SchedulerBucket
+	operations      []string
+	captureErr      map[SchedulerBucket]error
+	setErr          map[SchedulerBucket]error
+	lockBusy        bool
+	lockErr         error
+	reopenCalls     int
+}
+
+func (c *outboxCleanupCache) InvalidateGroupSnapshots(_ context.Context, buckets []SchedulerBucket) error {
+	c.invalidated = append(c.invalidated, append([]SchedulerBucket(nil), buckets...))
+	c.operations = append(c.operations, "invalidate")
+	return c.invalidateErr
+}
+
+func (r *outboxCleanupAccountRepo) GetByIDs(ctx context.Context, ids []int64) ([]*Account, error) {
+	r.batchReads++
+	r.batchIDs = append([]int64(nil), ids...)
+	if r.batchErr != nil {
+		return nil, r.batchErr
+	}
+	accounts := make([]*Account, 0, len(ids))
+	for _, id := range ids {
+		accounts = append(accounts, &Account{ID: id, Platform: PlatformOpenAI, Status: StatusActive, GroupIDs: r.groupIDs})
+	}
+	return accounts, ctx.Err()
+}
+
+func (r *outboxCleanupAccountRepo) GetByID(ctx context.Context, id int64) (*Account, error) {
+	r.singleReads++
+	if r.singleReadHook != nil {
+		r.singleReadHook(ctx)
+	}
+	return &Account{ID: id, Platform: PlatformOpenAI, Status: StatusActive, GroupIDs: r.groupIDs}, nil
+}
+
+func (r *outboxCleanupAccountRepo) ListSchedulableUngroupedByPlatform(context.Context, string) ([]Account, error) {
+	return nil, nil
+}
+
+func (r *outboxCleanupAccountRepo) ListSchedulableByGroupIDAndPlatform(context.Context, int64, string) ([]Account, error) {
+	return nil, nil
+}
+
+func (r *outboxCleanupAccountRepo) ListSchedulableUngroupedByPlatforms(context.Context, []string) ([]Account, error) {
+	return nil, nil
+}
+
+func (r *outboxCleanupAccountRepo) ListSchedulableByGroupIDAndPlatforms(context.Context, int64, []string) ([]Account, error) {
+	return nil, nil
+}
+
+func (r *outboxCleanupAccountRepo) ListSchedulableByPlatforms(context.Context, []string) ([]Account, error) {
+	return nil, nil
+}
+
+func (r *outboxCleanupRepo) ListPending(_ context.Context, limit int) ([]SchedulerOutboxEvent, error) {
+	r.pendingReads++
+	if r.pendingErr != nil {
+		return nil, r.pendingErr
+	}
+	events := make([]SchedulerOutboxEvent, 0, len(r.events))
+	for _, event := range r.events {
+		if r.processed[event.ID] {
+			continue
+		}
+		events = append(events, event)
+	}
+	sort.Slice(events, func(i, j int) bool { return events[i].ID < events[j].ID })
+	if limit > 0 && len(events) > limit {
+		events = events[:limit]
+	}
+	return events, nil
+}
+
+func (r *outboxCleanupRepo) Ack(_ context.Context, id int64) error {
+	r.ackCalls = append(r.ackCalls, id)
+	if r.ackErrByID != nil && r.ackErrByID[id] != nil {
+		return r.ackErrByID[id]
+	}
+	if r.ackErr != nil {
+		return r.ackErr
+	}
+	if r.processed == nil {
+		r.processed = make(map[int64]bool)
+	}
+	if r.processedAt == nil {
+		r.processedAt = make(map[int64]time.Time)
+	}
+	r.processed[id] = true
+	r.processedAt[id] = time.Now()
+	return nil
+}
+
+func (r *outboxCleanupRepo) FirstPendingCreatedAt(_ context.Context) (time.Time, bool, error) {
+	r.firstPendingCalls++
+	r.firstCreatedAfterID = append(r.firstCreatedAfterID, 0)
+	events, err := r.ListPending(context.Background(), 0)
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if len(events) == 0 {
+		return time.Time{}, false, nil
+	}
+	return events[0].CreatedAt, true, nil
+}
+
+func (r *outboxCleanupRepo) DeleteProcessed(_ context.Context, limit int) (int64, error) {
+	r.deleteCalls = append(r.deleteCalls, outboxCleanupDeleteCall{limit: limit})
+	if limit <= 0 {
+		return 0, nil
+	}
+	deleted := int64(0)
+	kept := make([]int64, 0, len(r.rows))
+	now := time.Now()
+	for _, id := range r.rows {
+		processedAt := r.processedAt[id]
+		if r.processed[id] && !processedAt.IsZero() && now.Sub(processedAt) >= 10*time.Second && deleted < int64(limit) {
+			deleted++
+			delete(r.processedAt, id)
+			delete(r.processed, id)
+			continue
+		}
+		kept = append(kept, id)
+	}
+	r.rows = kept
+	return deleted, nil
+}
+
+func (r *outboxCleanupRepo) TryAcquirePollLock(context.Context) (SchedulerOutboxLease, bool, error) {
+	r.pollLockAttempts++
+	if r.pollLockBusy {
+		return nil, false, nil
+	}
+	return outboxCleanupLease{release: func() { r.pollReleaseCount++ }}, true, nil
+}
+
+func TestSchedulerSnapshotServiceConsumesLowerIDCommittedLate(t *testing.T) {
+	cache := &outboxCleanupCache{}
+	repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 90, EventType: SchedulerOutboxEventAccountLastUsed}}}
+	svc := NewSchedulerSnapshotService(cache, repo, nil, nil, nil)
+	svc.pollOutbox()
+	repo.events = append(repo.events, SchedulerOutboxEvent{ID: 12, EventType: SchedulerOutboxEventAccountLastUsed})
+	svc.pollOutbox()
+
+	if !reflect.DeepEqual(repo.ackCalls, []int64{90, 12}) {
+		t.Fatalf("late lower ID must still be acknowledged, got %#v", repo.ackCalls)
+	}
+	if !repo.processed[12] || cache.watermark != 90 {
+		t.Fatalf("pending state must drive consumption while watermark stays diagnostic: processed=%v watermark=%d", repo.processed[12], cache.watermark)
+	}
+}
+
+func TestSchedulerSnapshotServiceRetriesHandleAndAckFailures(t *testing.T) {
+	t.Run("handle failure", func(t *testing.T) {
+		cache := &outboxCleanupCache{updateErr: errors.New("synthetic cache failure")}
+		repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 4, EventType: SchedulerOutboxEventAccountLastUsed, Payload: map[string]any{"last_used": map[string]any{"5": float64(10)}}}}}
+		svc := NewSchedulerSnapshotService(cache, repo, nil, nil, nil)
+		svc.pollOutbox()
+		if len(repo.ackCalls) != 0 || repo.processed[4] {
+			t.Fatal("failed event was acknowledged")
+		}
+		cache.updateErr = nil
+		svc.pollOutbox()
+		if !reflect.DeepEqual(repo.ackCalls, []int64{4}) || !repo.processed[4] {
+			t.Fatalf("event did not retry successfully: ack=%v", repo.ackCalls)
+		}
+	})
+	t.Run("ack failure", func(t *testing.T) {
+		repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 8, EventType: SchedulerOutboxEventAccountLastUsed}}, ackErr: errors.New("synthetic ack failure")}
+		svc := NewSchedulerSnapshotService(&outboxCleanupCache{}, repo, nil, nil, nil)
+		svc.pollOutbox()
+		if repo.processed[8] {
+			t.Fatal("failed ack marked event processed")
+		}
+		repo.ackErr = nil
+		svc.pollOutbox()
+		if !reflect.DeepEqual(repo.ackCalls, []int64{8, 8}) || !repo.processed[8] {
+			t.Fatalf("ack failure did not retry: ack=%v", repo.ackCalls)
+		}
+	})
+}
+
+func TestSchedulerSnapshotServicePollLeaseBusyDoesNoWork(t *testing.T) {
+	repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 2, EventType: SchedulerOutboxEventAccountLastUsed}}, pollLockBusy: true}
+	svc := NewSchedulerSnapshotService(&outboxCleanupCache{}, repo, nil, nil, nil)
+	svc.pollOutbox()
+	if repo.pollLockAttempts != 1 || repo.pendingReads != 0 || len(repo.ackCalls) != 0 {
+		t.Fatalf("busy lease must avoid reads and acknowledgements: lock=%d reads=%d ack=%v", repo.pollLockAttempts, repo.pendingReads, repo.ackCalls)
+	}
+}
+
+func TestSchedulerSnapshotServicePreInvalidatesAllMembershipBucketsBeforeRebuild(t *testing.T) {
+	zeroBucket := SchedulerBucket{GroupID: 0, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+	groupBucket := SchedulerBucket{GroupID: 7, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+	groupBucketForced := SchedulerBucket{GroupID: 7, Platform: PlatformOpenAI, Mode: SchedulerModeForced}
+	accountID := int64(50)
+	repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{
+		{ID: 1, EventType: SchedulerOutboxEventAccountGroupsChanged, AccountID: &accountID, Payload: map[string]any{"group_ids": []any{float64(0)}, "scheduler_buckets": []any{zeroBucket.String()}}},
+		{ID: 2, EventType: SchedulerOutboxEventAccountGroupsChanged, AccountID: &accountID, Payload: map[string]any{"group_ids": []any{float64(7)}, "scheduler_buckets": []any{groupBucket.String(), groupBucketForced.String()}}},
+	}}
+	cache := &outboxCleanupCache{}
+	svc := NewSchedulerSnapshotService(cache, repo, &outboxCleanupAccountRepo{}, nil, nil)
+	svc.pollOutbox()
+
+	if len(cache.invalidated) != 1 || len(cache.invalidated[0]) != 3 {
+		t.Fatalf("expected one batch invalidation for both events, got %#v", cache.invalidated)
+	}
+	wantOperations := []string{"invalidate", "rebuild:" + zeroBucket.String(), "rebuild:" + groupBucket.String(), "rebuild:" + groupBucketForced.String()}
+	if !reflect.DeepEqual(cache.operations, wantOperations) {
+		t.Fatalf("expected every mode rebuilt after invalidation: got %v, want %v", cache.operations, wantOperations)
+	}
+	if !reflect.DeepEqual(repo.ackCalls, []int64{1, 2}) {
+		t.Fatalf("membership events were not processed in order: %v", repo.ackCalls)
+	}
+}
+
+func TestLegacyMembershipRebuildsEveryInvalidatedBucketBeforeAck(t *testing.T) {
+	for _, eventType := range []string{SchedulerOutboxEventAccountChanged, SchedulerOutboxEventAccountGroupsChanged} {
+		for _, hasPayload := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/payload=%t", eventType, hasPayload), func(t *testing.T) {
+				var payload map[string]any
+				if hasPayload {
+					payload = map[string]any{"group_ids": []any{float64(7)}}
+				}
+				accountID := int64(50)
+				repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 1, EventType: eventType, AccountID: &accountID, Payload: payload}}}
+				cache := &outboxCleanupCache{}
+				svc := NewSchedulerSnapshotService(cache, repo, &outboxCleanupAccountRepo{groupIDs: []int64{9}}, nil, nil)
+				svc.pollOutbox()
+				if !reflect.DeepEqual(repo.ackCalls, []int64{1}) || len(cache.invalidated) != 1 {
+					t.Fatalf("legacy event not processed: acks=%v invalidations=%v", repo.ackCalls, cache.invalidated)
+				}
+				wantBuckets := append(schedulerCanonicalBuckets(0), schedulerCanonicalBuckets(9)...)
+				if hasPayload {
+					wantBuckets = append(wantBuckets, schedulerCanonicalBuckets(7)...)
+				}
+				if eventType == SchedulerOutboxEventAccountChanged {
+					wantBuckets = nil
+					groups := []int64{0, 9}
+					if hasPayload {
+						groups = append(groups, 7)
+					}
+					for _, groupID := range groups {
+						wantBuckets = append(wantBuckets,
+							SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeSingle},
+							SchedulerBucket{GroupID: groupID, Platform: PlatformOpenAI, Mode: SchedulerModeForced})
+					}
+				}
+				gotKeys, wantKeys := make([]string, 0), make([]string, 0)
+				for _, bucket := range cache.invalidated[0] {
+					gotKeys = append(gotKeys, bucket.String())
+				}
+				for _, bucket := range wantBuckets {
+					wantKeys = append(wantKeys, bucket.String())
+				}
+				sort.Strings(gotKeys)
+				sort.Strings(wantKeys)
+				if !reflect.DeepEqual(gotKeys, wantKeys) {
+					t.Fatalf("legacy invalidation omitted old/current/default groups: got %v, want %v", gotKeys, wantKeys)
+				}
+				want := []string{"invalidate"}
+				for _, bucket := range cache.invalidated[0] {
+					want = append(want, "rebuild:"+bucket.String())
+				}
+				if !reflect.DeepEqual(cache.operations, want) {
+					t.Fatalf("legacy event left invalidated buckets cold: got %v, want %v", cache.operations, want)
+				}
+				if _, mutated := payload["scheduler_buckets"]; mutated {
+					t.Fatal("normalization mutated the stored payload")
+				}
+			})
+		}
+	}
+}
+
+func TestLegacyMembershipFailureRemainsPendingUntilEveryModeRebuilds(t *testing.T) {
+	accountID := int64(50)
+	failedBucket := SchedulerBucket{GroupID: 7, Platform: PlatformAnthropic, Mode: SchedulerModeMixed}
+	repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 1, EventType: SchedulerOutboxEventAccountGroupsChanged, AccountID: &accountID, Payload: map[string]any{"group_ids": []any{float64(7)}}}}}
+	cache := &outboxCleanupCache{setErr: map[SchedulerBucket]error{failedBucket: ErrSchedulerBucketWriteFenced}}
+	svc := NewSchedulerSnapshotService(cache, repo, &outboxCleanupAccountRepo{}, nil, nil)
+	svc.pollOutbox()
+	if len(repo.ackCalls) != 0 || repo.processed[1] {
+		t.Fatalf("failed mixed-mode rebuild was acknowledged: %v", repo.ackCalls)
+	}
+	attempted := false
+	for _, operation := range cache.operations {
+		attempted = attempted || operation == "rebuild:"+failedBucket.String()
+	}
+	if !attempted {
+		t.Fatal("non-account-platform mixed bucket was never attempted")
+	}
+	if _, mutated := repo.events[0].Payload["scheduler_buckets"]; mutated {
+		t.Fatal("failed attempt mutated the stored payload")
+	}
+	delete(cache.setErr, failedBucket)
+	cache.operations = nil
+	svc.pollOutbox()
+	if !reflect.DeepEqual(repo.ackCalls, []int64{1}) || !repo.processed[1] {
+		t.Fatalf("legacy retry did not finish: %v", repo.ackCalls)
+	}
+	want := []string{"invalidate"}
+	for _, bucket := range cache.invalidated[1] {
+		want = append(want, "rebuild:"+bucket.String())
+	}
+	if !reflect.DeepEqual(cache.operations, want) {
+		t.Fatalf("retry did not rebuild every bucket: got %v, want %v", cache.operations, want)
+	}
+}
+
+func TestMembershipEventSkipsBucketAlreadyRebuiltByEarlierGroupChanged(t *testing.T) {
+	bucket := SchedulerBucket{GroupID: 77, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+	accountID := int64(50)
+	cache := &outboxCleanupCache{}
+	svc := NewSchedulerSnapshotService(cache, nil, &outboxCleanupAccountRepo{}, nil, nil)
+	seen := make(map[batchSeenKey]struct{})
+	markGroupLifecycleSeen(seen, bucket.GroupID)
+	event := SchedulerOutboxEvent{ID: 9, EventType: SchedulerOutboxEventAccountGroupsChanged, AccountID: &accountID, Payload: map[string]any{"scheduler_buckets": []any{bucket.String()}}}
+
+	if err := svc.handleSchedulerMembershipEvent(context.Background(), event, seen); err != nil {
+		t.Fatalf("membership replay after group rebuild failed: %v", err)
+	}
+	if len(cache.operations) != 0 {
+		t.Fatalf("membership event redundantly rebuilt a group/platform already refreshed: %#v", cache.operations)
+	}
+}
+
+func TestSchedulerSnapshotServicePreInvalidationFailureLeavesBatchPending(t *testing.T) {
+	bucket := SchedulerBucket{GroupID: 0, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+	accountID := int64(50)
+	repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 1, EventType: SchedulerOutboxEventAccountGroupsChanged, AccountID: &accountID, Payload: map[string]any{"scheduler_buckets": []any{bucket.String()}}}}}
+	cache := &outboxCleanupCache{invalidateErr: errors.New("synthetic invalidation failure")}
+	svc := NewSchedulerSnapshotService(cache, repo, &outboxCleanupAccountRepo{}, nil, nil)
+	svc.pollOutbox()
+	if len(repo.ackCalls) != 0 || repo.processed[1] || len(cache.operations) != 1 || cache.operations[0] != "invalidate" {
+		t.Fatalf("pre-invalidation failure must block all handlers and acks: ack=%v ops=%v", repo.ackCalls, cache.operations)
+	}
+}
+
+func TestSchedulerSnapshotServiceMembershipFencedAndBusyStayPending(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		configure func(*outboxCleanupCache, SchedulerBucket)
+		wantAck   bool
+	}{
+		{name: "busy", configure: func(c *outboxCleanupCache, _ SchedulerBucket) { c.lockBusy = true }},
+		{name: "fenced", configure: func(c *outboxCleanupCache, b SchedulerBucket) {
+			c.setErr = map[SchedulerBucket]error{b: ErrSchedulerBucketWriteFenced}
+		}},
+		{name: "confirmed retired", wantAck: true, configure: func(c *outboxCleanupCache, b SchedulerBucket) {
+			c.captureErr = map[SchedulerBucket]error{b: ErrSchedulerBucketRetired}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bucket := SchedulerBucket{GroupID: 0, Platform: PlatformOpenAI, Mode: SchedulerModeSingle}
+			accountID := int64(50)
+			repo := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 1, EventType: SchedulerOutboxEventAccountGroupsChanged, AccountID: &accountID, Payload: map[string]any{"scheduler_buckets": []any{bucket.String()}}}}}
+			cache := &outboxCleanupCache{}
+			tc.configure(cache, bucket)
+			svc := NewSchedulerSnapshotService(cache, repo, &outboxCleanupAccountRepo{}, nil, nil)
+			svc.pollOutbox()
+			if tc.wantAck {
+				if !reflect.DeepEqual(repo.ackCalls, []int64{1}) || cache.reopenCalls != 0 {
+					t.Fatalf("confirmed retired bucket must be skipped without Reopen: ack=%v reopen=%d", repo.ackCalls, cache.reopenCalls)
+				}
+			} else if len(repo.ackCalls) != 0 || repo.processed[1] {
+				t.Fatalf("fenced/busy membership must remain pending, ack=%v", repo.ackCalls)
+			}
+		})
+	}
 }
 
 func (c *outboxCleanupCache) GetSnapshot(ctx context.Context, bucket SchedulerBucket) ([]*Account, bool, error) {
@@ -25,11 +399,15 @@ func (c *outboxCleanupCache) GetSnapshot(ctx context.Context, bucket SchedulerBu
 }
 
 func (c *outboxCleanupCache) CaptureBucketWriteToken(ctx context.Context, bucket SchedulerBucket) (SchedulerBucketWriteToken, error) {
+	if err := c.captureErr[bucket]; err != nil {
+		return SchedulerBucketWriteToken{}, err
+	}
 	return SchedulerBucketWriteToken{Bucket: bucket, Epoch: 1}, nil
 }
 
 func (c *outboxCleanupCache) SetSnapshot(ctx context.Context, bucket SchedulerBucket, token SchedulerBucketWriteToken, accounts []Account) error {
-	return nil
+	c.operations = append(c.operations, "rebuild:"+bucket.String())
+	return c.setErr[bucket]
 }
 
 func (c *outboxCleanupCache) RetireBucket(ctx context.Context, bucket SchedulerBucket) error {
@@ -37,6 +415,7 @@ func (c *outboxCleanupCache) RetireBucket(ctx context.Context, bucket SchedulerB
 }
 
 func (c *outboxCleanupCache) ReopenBucket(ctx context.Context, bucket SchedulerBucket) (SchedulerBucketWriteToken, error) {
+	c.reopenCalls++
 	return SchedulerBucketWriteToken{Bucket: bucket, Epoch: 1}, nil
 }
 
@@ -65,7 +444,7 @@ func (c *outboxCleanupCache) UpdateLastUsed(ctx context.Context, updates map[int
 }
 
 func (c *outboxCleanupCache) TryLockBucket(ctx context.Context, bucket SchedulerBucket, ttl time.Duration) (bool, error) {
-	return true, nil
+	return !c.lockBusy, c.lockErr
 }
 
 func (c *outboxCleanupCache) UnlockBucket(ctx context.Context, bucket SchedulerBucket) error {
@@ -95,6 +474,16 @@ type outboxCleanupDeleteCall struct {
 type outboxCleanupRepo struct {
 	events              []SchedulerOutboxEvent
 	rows                []int64
+	processed           map[int64]bool
+	processedAt         map[int64]time.Time
+	ackErr              error
+	ackErrByID          map[int64]error
+	pendingErr          error
+	pollLockBusy        bool
+	pollLockAttempts    int
+	pollReleaseCount    int
+	pendingReads        int
+	ackCalls            []int64
 	maxIDCalls          int
 	maxIDErr            error
 	lockAcquired        bool
@@ -102,13 +491,20 @@ type outboxCleanupRepo struct {
 	releaseCount        int
 	deleteCalls         []outboxCleanupDeleteCall
 	firstCreatedAfterID []int64
+	firstPendingCalls   int
 }
 
 type outboxCleanupAccountRepo struct {
 	AccountRepository
+	groupIDs       []int64
+	batchReads     int
+	batchIDs       []int64
+	batchErr       error
+	singleReads    int
+	singleReadHook func(context.Context)
 }
 
-func (r *outboxCleanupAccountRepo) ListSchedulableUngroupedByPlatform(context.Context, string) ([]Account, error) {
+func (r *outboxCleanupAccountRepo) ListModelAvailabilityCandidates(context.Context, *int64, []string, bool) ([]Account, error) {
 	return nil, nil
 }
 
@@ -138,28 +534,12 @@ func (c *blockingOutboxCleanupCache) listCalls() int {
 	return c.calls
 }
 
-func (r *outboxCleanupRepo) ListAfterAndReleaseDedup(ctx context.Context, afterID int64, limit int) ([]SchedulerOutboxEvent, error) {
-	events := make([]SchedulerOutboxEvent, 0, len(r.events))
-	for _, event := range r.events {
-		if event.ID <= afterID {
-			continue
-		}
-		events = append(events, event)
-		if limit > 0 && len(events) >= limit {
-			break
-		}
-	}
-	return events, nil
+func (r *outboxCleanupRepo) ListAfterAndReleaseDedup(ctx context.Context, _ int64, limit int) ([]SchedulerOutboxEvent, error) {
+	return r.ListPending(ctx, limit)
 }
 
-func (r *outboxCleanupRepo) FirstCreatedAtAfter(ctx context.Context, afterID int64) (time.Time, bool, error) {
-	r.firstCreatedAfterID = append(r.firstCreatedAfterID, afterID)
-	for _, event := range r.events {
-		if event.ID > afterID {
-			return event.CreatedAt, true, nil
-		}
-	}
-	return time.Time{}, false, nil
+func (r *outboxCleanupRepo) FirstCreatedAtAfter(ctx context.Context, _ int64) (time.Time, bool, error) {
+	return r.FirstPendingCreatedAt(ctx)
 }
 
 func (r *outboxCleanupRepo) MaxID(ctx context.Context) (int64, error) {
@@ -176,36 +556,16 @@ func (r *outboxCleanupRepo) MaxID(ctx context.Context) (int64, error) {
 	return maxID, nil
 }
 
-func (r *outboxCleanupRepo) DeleteConsumedUpTo(ctx context.Context, watermark int64, limit int) (int64, error) {
-	r.deleteCalls = append(r.deleteCalls, outboxCleanupDeleteCall{
-		watermark: watermark,
-		limit:     limit,
-	})
-	if watermark <= 0 || limit <= 0 {
-		return 0, nil
-	}
-
-	deleted := int64(0)
-	kept := make([]int64, 0, len(r.rows))
-	for _, id := range r.rows {
-		if id <= watermark && deleted < int64(limit) {
-			deleted++
-			continue
-		}
-		kept = append(kept, id)
-	}
-	r.rows = kept
-	return deleted, nil
+func (r *outboxCleanupRepo) DeleteConsumedUpTo(ctx context.Context, _ int64, limit int) (int64, error) {
+	return r.DeleteProcessed(ctx, limit)
 }
 
-func (r *outboxCleanupRepo) TryAcquireCleanupLock(ctx context.Context) (SchedulerOutboxCleanupLease, bool, error) {
+func (r *outboxCleanupRepo) TryAcquireCleanupLock(context.Context) (SchedulerOutboxLease, bool, error) {
 	r.lockAttempts++
 	if !r.lockAcquired {
 		return nil, false, nil
 	}
-	return outboxCleanupLease{release: func() {
-		r.releaseCount++
-	}}, true, nil
+	return outboxCleanupLease{release: func() { r.releaseCount++ }}, true, nil
 }
 
 type outboxCleanupLease struct {
@@ -218,37 +578,38 @@ func (l outboxCleanupLease) Release() {
 	}
 }
 
-func TestSchedulerSnapshotServicePollOutboxCleansConsumedRowsAfterWatermark(t *testing.T) {
+func TestSchedulerSnapshotServicePollOutboxCleansOnlyOldProcessedRows(t *testing.T) {
 	cache := &outboxCleanupCache{}
+	processed := make(map[int64]bool, 9999)
+	processedAt := make(map[int64]time.Time, 9999)
+	old := time.Now().Add(-time.Hour)
+	for id := int64(1); id < 10000; id++ {
+		processed[id] = true
+		processedAt[id] = old
+	}
 	repo := &outboxCleanupRepo{
-		events: []SchedulerOutboxEvent{
-			{ID: 10000, EventType: SchedulerOutboxEventAccountLastUsed},
-		},
-		rows:         int64Range(1, 10003),
-		lockAcquired: true,
+		events: []SchedulerOutboxEvent{{ID: 10000, EventType: SchedulerOutboxEventAccountLastUsed}},
+		rows:   int64Range(1, 10003), processed: processed, processedAt: processedAt, lockAcquired: true,
 	}
 	svc := NewSchedulerSnapshotService(cache, repo, nil, nil, nil)
 
 	svc.pollOutbox()
 
-	if cache.watermark != 10000 {
-		t.Fatalf("expected watermark 10000, got %d", cache.watermark)
+	if cache.watermark != 10000 || !reflect.DeepEqual(cache.setWatermarks, []int64{10000}) {
+		t.Fatalf("expected diagnostic watermark 10000, got value=%d writes=%#v", cache.watermark, cache.setWatermarks)
 	}
-	if !reflect.DeepEqual(cache.setWatermarks, []int64{10000}) {
-		t.Fatalf("unexpected watermark writes: %#v", cache.setWatermarks)
-	}
-	if !reflect.DeepEqual(repo.rows, []int64{10001, 10002, 10003}) {
-		t.Fatalf("expected rows above watermark to remain, got %#v", repo.rows)
+	if !reflect.DeepEqual(repo.rows, []int64{10000, 10001, 10002, 10003}) {
+		t.Fatalf("expected recent processed and unprocessed rows to remain, got %#v", repo.rows)
 	}
 	if repo.lockAttempts != 1 || repo.releaseCount != 1 {
-		t.Fatalf("expected one lock acquire/release, got acquire=%d release=%d", repo.lockAttempts, repo.releaseCount)
+		t.Fatalf("expected one cleanup lock acquire/release, got acquire=%d release=%d", repo.lockAttempts, repo.releaseCount)
 	}
-	if len(repo.deleteCalls) != 3 {
-		t.Fatalf("expected cleanup to loop until a short batch, got %d calls", len(repo.deleteCalls))
+	if len(repo.deleteCalls) != 2 {
+		t.Fatalf("expected bounded processed cleanup, got %d calls", len(repo.deleteCalls))
 	}
 	for _, call := range repo.deleteCalls {
-		if call.watermark != 10000 || call.limit != schedulerOutboxCleanupBatch {
-			t.Fatalf("unexpected cleanup call: %#v", call)
+		if call.watermark != 0 || call.limit != schedulerOutboxCleanupBatch {
+			t.Fatalf("cleanup must not use a watermark: %#v", call)
 		}
 	}
 }
@@ -345,8 +706,8 @@ func TestSchedulerSnapshotServicePollOutboxDoesNotUseConsumedEventForLag(t *test
 	if cache.watermark != 7 {
 		t.Fatalf("expected watermark 7, got %d", cache.watermark)
 	}
-	if !reflect.DeepEqual(repo.firstCreatedAfterID, []int64{7}) {
-		t.Fatalf("expected lag check after consumed watermark, got %#v", repo.firstCreatedAfterID)
+	if !reflect.DeepEqual(repo.firstCreatedAfterID, []int64{0}) {
+		t.Fatalf("expected lag lookup to ignore the consumed watermark, got %#v", repo.firstCreatedAfterID)
 	}
 	if cache.listBucketCalls != 0 {
 		t.Fatalf("expected consumed event not to trigger full rebuild, got %d attempts", cache.listBucketCalls)
@@ -436,6 +797,7 @@ func TestSchedulerSnapshotServiceCheckOutboxLagFailedRebuildRearmsAfterRecovery(
 		t.Fatalf("expected a failed rebuild to stay bounded within the episode, got %d attempts", cache.listBucketCalls)
 	}
 
+	repo.processed = map[int64]bool{1: true}
 	svc.checkOutboxLag(context.Background(), 1)
 	repo.events = append(repo.events, SchedulerOutboxEvent{ID: 2, CreatedAt: time.Now().Add(-time.Hour)})
 	repo.rows = []int64{2}
@@ -731,11 +1093,11 @@ func TestSchedulerSnapshotServicePollOutboxEmptyBatchClearsDegradedEpisode(t *te
 	cache.watermark = 1
 	svc.pollOutbox()
 
-	if !reflect.DeepEqual(repo.firstCreatedAfterID, []int64{0}) {
-		t.Fatalf("expected empty poll to use the empty batch as recovery evidence, got watermarks %#v", repo.firstCreatedAfterID)
+	if !reflect.DeepEqual(repo.firstCreatedAfterID, []int64{0, 0}) {
+		t.Fatalf("expected both lag queries to ignore the watermark, got %#v", repo.firstCreatedAfterID)
 	}
-	if repo.maxIDCalls != 1 {
-		t.Fatalf("expected empty poll to skip a redundant backlog query, got %d health checks", repo.maxIDCalls)
+	if repo.maxIDCalls != 2 {
+		t.Fatalf("expected the processed batch to run backlog diagnosis, got %d health checks", repo.maxIDCalls)
 	}
 
 	repo.events = append(repo.events, SchedulerOutboxEvent{ID: 2, CreatedAt: time.Now().Add(-time.Hour)})
@@ -816,8 +1178,9 @@ func TestSchedulerSnapshotServiceEmptyPollDoesNotReleaseRunningRebuild(t *testin
 		release:            make(chan struct{}),
 	}
 	repo := &outboxCleanupRepo{
-		events: []SchedulerOutboxEvent{{ID: 1, CreatedAt: time.Now().Add(-time.Hour)}},
-		rows:   []int64{1},
+		events:    []SchedulerOutboxEvent{{ID: 1, CreatedAt: time.Now().Add(-time.Hour)}},
+		rows:      []int64{1},
+		processed: map[int64]bool{1: true},
 	}
 	cfg := &config.Config{
 		Gateway: config.GatewayConfig{
@@ -865,23 +1228,22 @@ func TestSchedulerSnapshotServiceEmptyPollDoesNotReleaseRunningRebuild(t *testin
 	}
 }
 
-func TestSchedulerSnapshotServiceCleanupSkipsNonPositiveWatermark(t *testing.T) {
+func TestSchedulerSnapshotServiceCleanupRequiresProcessedAgeNotWatermark(t *testing.T) {
+	old := time.Now().Add(-time.Hour)
 	repo := &outboxCleanupRepo{
-		rows:         []int64{1, 2, 3},
-		lockAcquired: true,
+		rows: []int64{1, 2, 3}, lockAcquired: true,
+		processed:   map[int64]bool{1: true, 2: true},
+		processedAt: map[int64]time.Time{1: old, 2: time.Now()},
 	}
 	svc := NewSchedulerSnapshotService(&outboxCleanupCache{}, repo, nil, nil, nil)
 
-	svc.cleanupConsumedOutbox(0)
+	svc.cleanupConsumedOutbox()
 
-	if repo.lockAttempts != 0 {
-		t.Fatalf("expected no lock attempt for non-positive watermark, got %d", repo.lockAttempts)
+	if repo.lockAttempts != 1 || repo.releaseCount != 1 {
+		t.Fatalf("expected cleanup lock acquire/release, got %d/%d", repo.lockAttempts, repo.releaseCount)
 	}
-	if len(repo.deleteCalls) != 0 {
-		t.Fatalf("expected no delete calls, got %#v", repo.deleteCalls)
-	}
-	if !reflect.DeepEqual(repo.rows, []int64{1, 2, 3}) {
-		t.Fatalf("expected rows unchanged, got %#v", repo.rows)
+	if !reflect.DeepEqual(repo.rows, []int64{2, 3}) {
+		t.Fatalf("cleanup must retain recent processed and pending rows, got %#v", repo.rows)
 	}
 }
 
@@ -891,4 +1253,71 @@ func int64Range(start, end int64) []int64 {
 		values = append(values, id)
 	}
 	return values
+}
+
+func TestPollOutboxPrefetches200AccountsBeforeAnyEventRead(t *testing.T) {
+	cache := &outboxCleanupCache{}
+	outbox := &outboxCleanupRepo{}
+	accounts := &outboxCleanupAccountRepo{groupIDs: []int64{7}}
+	for id := int64(1); id <= 200; id++ {
+		accountID := id
+		outbox.events = append(outbox.events, SchedulerOutboxEvent{ID: id, EventType: SchedulerOutboxEventAccountChanged, AccountID: &accountID})
+	}
+	accounts.singleReadHook = func(ctx context.Context) {
+		if accounts.batchReads != 1 || len(cache.invalidated) != 1 {
+			t.Fatal("serial account read occurred before batch prefetch and complete invalidation")
+		}
+		if err := ctx.Err(); err != nil {
+			t.Fatalf("event inherited an exhausted preparation deadline: %v", err)
+		}
+	}
+	NewSchedulerSnapshotService(cache, outbox, accounts, nil, nil).pollOutbox()
+	if accounts.batchReads != 1 || len(accounts.batchIDs) != 200 || len(outbox.ackCalls) != 200 {
+		t.Fatalf("batch made no complete progress: batch=%d ids=%d acks=%d", accounts.batchReads, len(accounts.batchIDs), len(outbox.ackCalls))
+	}
+	if len(cache.invalidated) != 1 || len(cache.invalidated[0]) != 4 {
+		t.Fatalf("ordinary status change invalidated unrelated platforms: %v", cache.invalidated)
+	}
+}
+
+func TestPollOutboxPrefetchFailureDoesNotInvalidateOrAck(t *testing.T) {
+	id := int64(1)
+	cache := &outboxCleanupCache{}
+	outbox := &outboxCleanupRepo{events: []SchedulerOutboxEvent{{ID: 1, EventType: SchedulerOutboxEventAccountChanged, AccountID: &id}}}
+	accounts := &outboxCleanupAccountRepo{batchErr: errors.New("synthetic prefetch failure")}
+	NewSchedulerSnapshotService(cache, outbox, accounts, nil, nil).pollOutbox()
+	if len(cache.invalidated) != 0 || len(outbox.ackCalls) != 0 || accounts.singleReads != 0 {
+		t.Fatalf("prefetch failure caused partial work: invalidations=%v acks=%v reads=%d", cache.invalidated, outbox.ackCalls, accounts.singleReads)
+	}
+	accounts.batchErr = nil
+	NewSchedulerSnapshotService(cache, outbox, accounts, nil, nil).pollOutbox()
+	if !reflect.DeepEqual(outbox.ackCalls, []int64{1}) {
+		t.Fatalf("prefetch retry failed to progress: %v", outbox.ackCalls)
+	}
+}
+
+func TestAccountChangeBucketsOnlyIncludeParticipatingPlatforms(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		account Account
+		want    []SchedulerBucket
+	}{
+		{"gemini", Account{Platform: PlatformGemini}, []SchedulerBucket{
+			{GroupID: 7, Platform: PlatformGemini, Mode: SchedulerModeSingle},
+			{GroupID: 7, Platform: PlatformGemini, Mode: SchedulerModeForced},
+			{GroupID: 7, Platform: PlatformGemini, Mode: SchedulerModeMixed},
+		}},
+		{"antigravity_mixed", Account{Platform: PlatformAntigravity, Extra: map[string]any{"mixed_scheduling": true}}, []SchedulerBucket{
+			{GroupID: 7, Platform: PlatformAntigravity, Mode: SchedulerModeSingle},
+			{GroupID: 7, Platform: PlatformAntigravity, Mode: SchedulerModeForced},
+			{GroupID: 7, Platform: PlatformAnthropic, Mode: SchedulerModeMixed},
+			{GroupID: 7, Platform: PlatformGemini, Mode: SchedulerModeMixed},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := schedulerAccountChangeBuckets(&tc.account, []int64{7}); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("wrong participation buckets: got %v want %v", got, tc.want)
+			}
+		})
+	}
 }

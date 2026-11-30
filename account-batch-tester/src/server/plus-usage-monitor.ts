@@ -1,0 +1,207 @@
+import type { Account, PlusUsageAccountRow, PlusUsagePanel, PlusUsageTrendPoint } from '../shared/types.js'
+import { currentCodexUsage, isUsagePanelAccount, usagePanelPlan } from './account-inspection.js'
+import { USAGE_PLANS, type UsagePlan } from '../shared/usage-plans.js'
+import { config } from './config.js'
+import { aggregatePlusUsage } from './plus-usage-aggregation.js'
+import { buildGlobalPrediction, estimateFromCycle } from './plus-usage-prediction.js'
+import { plusUsageSchedulingHints } from './plus-usage-scheduling.js'
+import { AGENT_PORTAL_ADMIN_SESSION_HASH, audit, getAgentPortalAdminAuthStatus, getLatestPlusUsageSnapshotTime, insertPlusUsageSnapshots, listPlusUsageSnapshotsSince, prunePlusUsageSnapshots, updateSessionUser } from './database.js'
+import { upstream, UpstreamError } from './upstream.js'
+
+const SNAPSHOT_MIN_INTERVAL_MS = 10 * 60 * 1000
+const TREND_WINDOW_HOURS = 48
+const TREND_MAX_POINTS = 200
+
+interface SeriesPoint { t: number; value: number }
+
+async function assertPortalAdminAuth(): Promise<string> {
+  const status = getAgentPortalAdminAuthStatus()
+  if (!status.configured) throw new UpstreamError('未配置代理看板读取授权，无法读取 Plus 用量面板', 503, 'ADMIN_SESSION_REQUIRED')
+  const user = await upstream.currentUser(AGENT_PORTAL_ADMIN_SESSION_HASH)
+  if (user.role !== 'admin' || user.status === 'disabled') throw new UpstreamError('代理看板读取授权不是可用管理员，无法读取 Plus 用量面板', 403, 'ADMIN_REQUIRED')
+  updateSessionUser(AGENT_PORTAL_ADMIN_SESSION_HASH, user)
+  return AGENT_PORTAL_ADMIN_SESSION_HASH
+}
+
+export async function listUsageOauthAccounts(sessionHash: string): Promise<Account[]> {
+  const result: Account[] = []
+  let page = 1
+  let pages = 1
+  do {
+    const params = new URLSearchParams({ page: String(page), page_size: '100', platform: 'openai', type: 'oauth' })
+    const response = await upstream.listAccounts(sessionHash, params)
+    result.push(...response.items)
+    pages = response.pages
+    page += 1
+  } while (page <= pages)
+  return Array.from(new Map(result.filter(isUsagePanelAccount).map(account => [account.id, account])).values())
+}
+
+export async function listPlusOauthAccounts(sessionHash: string): Promise<Account[]> {
+  return (await listUsageOauthAccounts(sessionHash)).filter(account => usagePanelPlan(account) === 'plus')
+}
+
+function snapshotRows(accounts: Account[]) {
+  const now = Date.now()
+  return accounts.map((account) => ({
+    plan: usagePanelPlan(account)!,
+    accountId: account.id,
+    accountName: account.name,
+    status: account.status,
+    ...currentCodexUsage(account, now)
+  }))
+}
+
+export function collectUsageSnapshot(sessionHash: string, accounts: Account[], force = false, plans: UsagePlan[] = USAGE_PLANS): { collected: boolean; takenAt: string | null } {
+  const now = Date.now()
+  const takenAt = new Date(now).toISOString()
+  const eligible = accounts.filter(isUsagePanelAccount)
+  let collected = false
+  let latest: string | null = null
+  for (const plan of plans) {
+    const previous = getLatestPlusUsageSnapshotTime(plan)
+    if (previous && (!latest || previous > latest)) latest = previous
+    if (!force && previous && now - Date.parse(previous) < SNAPSHOT_MIN_INTERVAL_MS) continue
+    const rows = eligible.filter(account => usagePanelPlan(account) === plan)
+    if (!rows.length) continue
+    insertPlusUsageSnapshots(takenAt, snapshotRows(rows))
+    collected = true
+  }
+  if (collected) prunePlusUsageSnapshots()
+  return { collected, takenAt: collected ? takenAt : latest }
+}
+
+export function collectPlusUsageSnapshot(sessionHash: string, accounts: Account[], force = false) {
+  return collectUsageSnapshot(sessionHash, accounts, force, ['plus'])
+}
+
+export { buildGlobalPrediction } from './plus-usage-prediction.js'
+
+function aggregateSeries(rows: Array<{ taken_at: string; account_id: number; used_7d: number | null }>): Array<{ t: number; avg7d: number; count: number }> {
+  const byTime = new Map<string, { sum: number; count: number }>()
+  for (const row of rows) {
+    if (row.used_7d === null) continue
+    const bucket = byTime.get(row.taken_at) ?? { sum: 0, count: 0 }
+    bucket.sum += row.used_7d
+    bucket.count += 1
+    byTime.set(row.taken_at, bucket)
+  }
+  return Array.from(byTime.entries())
+    .map(([takenAt, bucket]) => ({ t: Date.parse(takenAt), avg7d: bucket.sum / bucket.count, count: bucket.count }))
+    .sort((left, right) => left.t - right.t)
+}
+
+function accountSeries(rows: Array<{ taken_at: string; account_id: number; used_7d: number | null }>, accountId: number): SeriesPoint[] {
+  return rows
+    .filter((row) => row.account_id === accountId && row.used_7d !== null)
+    .map((row) => ({ t: Date.parse(row.taken_at), value: row.used_7d as number }))
+}
+
+function resetBuckets(resetAt: number | null): 'lt24h' | '24to48h' | 'gt48h' | 'unknown' {
+  if (resetAt === null || resetAt <= Date.now()) return 'unknown'
+  const hours = (resetAt - Date.now()) / 3_600_000
+  if (hours <= 24) return 'lt24h'
+  if (hours <= 48) return '24to48h'
+  return 'gt48h'
+}
+
+export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?: boolean } = {}): Promise<PlusUsagePanel> {
+  const sessionHash = await assertPortalAdminAuth()
+  const plans: UsagePlan[] = options.includeTeam === false ? ['plus'] : USAGE_PLANS
+  const accounts = (await listUsageOauthAccounts(sessionHash)).filter(account => plans.includes(usagePanelPlan(account)!))
+  collectUsageSnapshot(sessionHash, accounts, options.force === true, plans)
+
+  const trendSince = new Date(Date.now() - TREND_WINDOW_HOURS * 3_600_000).toISOString()
+  const history = listPlusUsageSnapshotsSince(trendSince, plans)
+
+  const now = Date.now()
+  const schedulingHints = plusUsageSchedulingHints(accounts, now)
+  const rows: PlusUsageAccountRow[] = accounts.map((account) => {
+    const { used5h, used7d, reset5hAt, reset7dAt } = currentCodexUsage(account, now)
+    const cycle = estimateFromCycle(used7d, reset7dAt, now)
+    return {
+      plan_type: usagePanelPlan(account)!,
+      account_id: account.id,
+      account_name: account.name,
+      status: account.status,
+      schedulable: account.schedulable,
+      used_5h_percent: used5h,
+      used_7d_percent: used7d,
+      reset_5h_at: reset5hAt === null ? null : new Date(reset5hAt).toISOString(),
+      reset_7d_at: reset7dAt === null ? null : new Date(reset7dAt).toISOString(),
+      predicted_exhaustion_hours: cycle.hours_until_exhausted,
+      predicted_exhaustion_at: cycle.exhausted_at,
+      burn_rate_per_hour: cycle.rate_percent_per_hour,
+      prediction_state: cycle.state,
+      scheduling: schedulingHints.get(account.id)
+    }
+  })
+
+  const weighted = options.includeTeam !== false
+  const { fiveHour, sevenDay } = aggregatePlusUsage(rows, weighted)
+  const capacityUnits = sevenDay.capacity_units
+  const usedUnits = sevenDay.used_units
+  const trendSeries = aggregateSeries(history)
+  const latestAvg = trendSeries.length > 0 ? trendSeries[trendSeries.length - 1]!.avg7d : (sevenDay.used_percent ?? 0)
+
+  const reset7dBuckets = { lt24h: 0, from24to48h: 0, after48h: 0, unknown: 0 }
+  const future7dResets: number[] = []
+  for (const row of rows) {
+    const bucket = resetBuckets(row.reset_7d_at === null ? null : Date.parse(row.reset_7d_at))
+    if (bucket === 'lt24h') reset7dBuckets.lt24h += 1
+    else if (bucket === '24to48h') reset7dBuckets.from24to48h += 1
+    else if (bucket === 'gt48h') reset7dBuckets.after48h += 1
+    else reset7dBuckets.unknown += 1
+    if (row.reset_7d_at !== null) {
+      const resetAt = Date.parse(row.reset_7d_at)
+      if (Number.isFinite(resetAt) && resetAt > Date.now()) future7dResets.push(resetAt)
+    }
+  }
+
+  const nextResetAt = future7dResets.length > 0 ? new Date(Math.min(...future7dResets)).toISOString() : null
+  const lastResetAt = future7dResets.length > 0 ? new Date(Math.max(...future7dResets)).toISOString() : null
+  const globalPrediction = buildGlobalPrediction(rows, now, weighted)
+
+  // Keep independent sampling schedules from appearing as jumps in a mixed pool.
+  const trendByPlan = Object.fromEntries(plans.map(plan => [plan,
+    aggregateSeries(history.filter(row => (row.usage_plan ?? 'plus') === plan)).slice(-TREND_MAX_POINTS).map(point => ({
+      taken_at: new Date(point.t).toISOString(), avg_used_7d_percent: point.avg7d, account_count: point.count
+    }))
+  ])) as Partial<Record<UsagePlan, PlusUsageTrendPoint[]>>
+  const trend = trendByPlan.plus ?? []
+
+  const panel: PlusUsagePanel = {
+    generated_at: new Date().toISOString(),
+    plan_counts: {
+      plus: accounts.filter(account => usagePanelPlan(account) === 'plus').length,
+      team: accounts.filter(account => usagePanelPlan(account) === 'team').length,
+      business: accounts.filter(account => usagePanelPlan(account) === 'business').length
+    },
+    total_accounts: accounts.length,
+    accounts_with_7d_data: sevenDay.account_count,
+    status_counts: {
+      active: rows.filter((row) => row.status === 'active').length,
+      rate_limited: rows.filter((row) => row.status === 'rate_limited').length,
+      other: rows.filter((row) => row.status !== 'active' && row.status !== 'rate_limited').length
+    },
+    capacity_units: capacityUnits,
+    used_units: usedUnits,
+    free_units: Math.max(0, capacityUnits - usedUnits),
+    utilization_percent: sevenDay.used_percent ?? 0,
+    avg_used_7d_percent: sevenDay.used_percent ?? 0,
+    avg_used_5h_percent: fiveHour.used_percent ?? 0,
+    reset_stats: {
+      buckets: reset7dBuckets,
+      next_7d_reset_at: nextResetAt,
+      last_7d_reset_at: lastResetAt,
+      avg_hours_until_7d_reset: future7dResets.length > 0 ? future7dResets.reduce((sum, resetAt) => sum + (resetAt - Date.now()), 0) / future7dResets.length / 3_600_000 : null
+    },
+    prediction: globalPrediction,
+    trend,
+    trend_by_plan: trendByPlan,
+    accounts: rows.sort((left, right) => (right.used_7d_percent ?? -1) - (left.used_7d_percent ?? -1))
+  }
+
+  audit(null, 'plus.usage_panel.view', undefined, { total: panel.total_accounts, utilization: Math.round(panel.utilization_percent * 10) / 10 })
+  return panel
+}

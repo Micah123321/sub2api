@@ -155,6 +155,30 @@ type BatchImagePublicListResponse struct {
 	HasMore bool                     `json:"has_more"`
 }
 
+// BatchImagePanelListRepository is optional so gateway-only repositories remain compatible.
+type BatchImagePanelListRepository interface {
+	ListBatchImageJobsForUser(ctx context.Context, userID int64, apiKeyID *int64, filter BatchImageJobFilter) ([]*BatchImageJob, error)
+}
+
+type BatchImagePanelJobsQuery struct {
+	BatchImageJobsQuery
+	Page     int
+	PageSize int
+	APIKeyID *int64
+}
+
+type BatchImagePanelJob struct {
+	*BatchImagePublicBatch
+	APIKeyID *int64 `json:"api_key_id"`
+}
+
+type BatchImagePanelListResponse struct {
+	Items    []*BatchImagePanelJob `json:"items"`
+	Page     int                   `json:"page"`
+	PageSize int                   `json:"page_size"`
+	HasMore  bool                  `json:"has_more"`
+}
+
 type BatchImagePublicModel struct {
 	ID       string `json:"id"`
 	Object   string `json:"object"`
@@ -541,6 +565,29 @@ func (s *BatchImagePublicService) Get(ctx context.Context, owner BatchImageOwner
 }
 
 func (s *BatchImagePublicService) List(ctx context.Context, owner BatchImageOwner, query BatchImageJobsQuery) (*BatchImagePublicListResponse, error) {
+	filter, err := batchImageJobsFilter(query)
+	if err != nil {
+		return nil, err
+	}
+	if filter.Limit <= 0 || filter.Limit > 100 {
+		filter.Limit = 20
+	}
+	jobs, err := s.Repo.ListBatchImageJobsForOwner(ctx, owner.UserID, owner.APIKeyID, filter)
+	if err != nil {
+		return nil, err
+	}
+	data := make([]*BatchImagePublicBatch, 0, len(jobs))
+	for _, job := range jobs {
+		data = append(data, BatchImageJobToPublic(job))
+	}
+	return &BatchImagePublicListResponse{
+		Object:  "list",
+		Data:    data,
+		HasMore: len(data) == filter.Limit,
+	}, nil
+}
+
+func batchImageJobsFilter(query BatchImageJobsQuery) (BatchImageJobFilter, error) {
 	filter := BatchImageJobFilter{Limit: query.Limit, Offset: parseBatchImageCursor(query.Cursor), ExcludeDeleted: true}
 	filter.TaskNameLike = strings.TrimSpace(query.TaskName)
 	switch strings.TrimSpace(query.Status) {
@@ -569,7 +616,7 @@ func (s *BatchImagePublicService) List(ctx context.Context, owner BatchImageOwne
 		downloaded := false
 		filter.Downloaded = &downloaded
 	default:
-		return nil, ErrBatchImageInvalidItems
+		return BatchImageJobFilter{}, ErrBatchImageInvalidItems
 	}
 	if from := parseBatchImageListTime(query.From); from != nil {
 		filter.CreatedAfter = from
@@ -577,22 +624,46 @@ func (s *BatchImagePublicService) List(ctx context.Context, owner BatchImageOwne
 	if to := parseBatchImageListTime(query.To); to != nil {
 		filter.CreatedBefore = to
 	}
-	if filter.Limit <= 0 || filter.Limit > 100 {
-		filter.Limit = 20
+	return filter, nil
+}
+
+func (s *BatchImagePublicService) ListForUser(ctx context.Context, userID int64, query BatchImagePanelJobsQuery) (*BatchImagePanelListResponse, error) {
+	if userID <= 0 || (query.APIKeyID != nil && *query.APIKeyID <= 0) {
+		return nil, ErrBatchImageInvalidItems
 	}
-	jobs, err := s.Repo.ListBatchImageJobsForOwner(ctx, owner.UserID, owner.APIKeyID, filter)
+	repo, ok := s.Repo.(BatchImagePanelListRepository)
+	if !ok {
+		return nil, errors.New("batch image user list repository is not configured")
+	}
+	page, pageSize := query.Page, query.PageSize
+	if page <= 0 {
+		page = 1
+	}
+	if pageSize <= 0 || pageSize > 100 {
+		pageSize = 20
+	}
+	if page-1 > int(^uint(0)>>1)/pageSize {
+		return nil, ErrBatchImageInvalidItems
+	}
+	filter, err := batchImageJobsFilter(query.BatchImageJobsQuery)
 	if err != nil {
 		return nil, err
 	}
-	data := make([]*BatchImagePublicBatch, 0, len(jobs))
-	for _, job := range jobs {
-		data = append(data, BatchImageJobToPublic(job))
+	filter.Limit = pageSize + 1
+	filter.Offset = (page - 1) * pageSize
+	jobs, err := repo.ListBatchImageJobsForUser(ctx, userID, query.APIKeyID, filter)
+	if err != nil {
+		return nil, err
 	}
-	return &BatchImagePublicListResponse{
-		Object:  "list",
-		Data:    data,
-		HasMore: len(data) == filter.Limit,
-	}, nil
+	hasMore := len(jobs) > pageSize
+	if hasMore {
+		jobs = jobs[:pageSize]
+	}
+	items := make([]*BatchImagePanelJob, 0, len(jobs))
+	for _, job := range jobs {
+		items = append(items, &BatchImagePanelJob{BatchImagePublicBatch: BatchImageJobToPublic(job), APIKeyID: job.APIKeyID})
+	}
+	return &BatchImagePanelListResponse{Items: items, Page: page, PageSize: pageSize, HasMore: hasMore}, nil
 }
 
 func (s *BatchImagePublicService) MarkDownloaded(ctx context.Context, owner BatchImageOwner, batchID string) error {
@@ -944,9 +1015,10 @@ func (s *BatchImagePublicService) selectProviderAndAccount(ctx context.Context, 
 		if err != nil {
 			return nil, nil, err
 		}
+		// 与普通账号调度一致：priority 数值越小越优先，同优先级按 ID 排序。
 		sort.SliceStable(accounts, func(i, j int) bool {
 			if accounts[i].Priority != accounts[j].Priority {
-				return accounts[i].Priority > accounts[j].Priority
+				return accounts[i].Priority < accounts[j].Priority
 			}
 			return accounts[i].ID < accounts[j].ID
 		})

@@ -1,0 +1,2 @@
+ALTER TABLE scheduler_outbox
+    ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ NULL;

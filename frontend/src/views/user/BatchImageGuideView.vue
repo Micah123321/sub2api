@@ -63,7 +63,7 @@
               <button
                 type="button"
                 class="btn btn-secondary btn-sm text-red-600 hover:text-red-700 dark:text-red-400"
-                :disabled="bulkDeleting"
+                :disabled="bulkDeleting || selectedDeletableRows.length === 0"
                 @click="deleteSelectedJobs"
               >
                 <Icon :name="bulkDeleting ? 'refresh' : 'trash'" size="sm" class="mr-1.5" :class="bulkDeleting ? 'animate-spin' : ''" />
@@ -114,7 +114,7 @@
 	                <Icon :name="expandedParentIds.has(row.id) ? 'chevronDown' : 'chevronRight'" size="xs" />
 	              </button>
 	              <span v-else class="w-6 flex-shrink-0" />
-	              <button type="button" class="min-w-0 flex-1 rounded-lg py-1 text-left transition-colors hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/30 dark:hover:bg-dark-700" @click="selectJob(row.id)">
+	              <button type="button" class="min-w-0 flex-1 rounded-lg py-1 text-left transition-colors hover:bg-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/30 dark:hover:bg-dark-700" :disabled="!apiKeyForJob(row)" :title="apiKeyForJob(row) ? undefined : unavailableKeyHint" @click="selectJob(row.id)">
 	                <span
 	                  class="flex min-w-0 items-center gap-2 text-sm font-medium"
 	                  :class="row.task_name ? 'text-gray-900 dark:text-white' : 'text-gray-500 dark:text-gray-400'"
@@ -140,9 +140,12 @@
 	            </div>
 	          </template>
 
-          <template #cell-api_key_name="{ value }">
+          <template #cell-api_key_name="{ row, value }">
             <span class="block truncate text-center text-sm text-gray-700 dark:text-gray-300">
-              {{ value || t('batchImage.list.keyNotRecorded') }}
+              {{ apiKeys.find(key => key.id === row.api_key_id)?.name || value || t('batchImage.list.keyNotRecorded') }}
+            </span>
+            <span v-if="!apiKeyForJob(row)" class="mt-1 block text-center text-xs text-amber-700 dark:text-amber-300" :title="unavailableKeyHint">
+              {{ unavailableKeyHint }}
             </span>
           </template>
 
@@ -180,7 +183,8 @@
               <button
                 type="button"
                 class="batch-row-action flex flex-col items-center gap-0.5 rounded-lg p-1.5 text-gray-500 transition-colors hover:bg-gray-100 hover:text-primary-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/30 dark:hover:bg-dark-700 dark:hover:text-primary-400"
-                :title="t('batchImage.actions.viewDetail')"
+                :disabled="!apiKeyForJob(row)"
+                :title="apiKeyForJob(row) ? t('batchImage.actions.viewDetail') : unavailableKeyHint"
                 @click="selectJob(row.id)"
               >
                 <Icon name="eye" size="sm" />
@@ -191,7 +195,7 @@
                 class="batch-row-action flex flex-col items-center gap-0.5 rounded-lg p-1.5 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500/30"
                 :class="canDownload(row) ? 'text-gray-500 hover:bg-green-50 hover:text-green-600 dark:hover:bg-green-900/20 dark:hover:text-green-400' : 'text-gray-300 dark:text-dark-500'"
                 :disabled="!canDownload(row) || downloading"
-                :title="t('batchImage.actions.downloadZip')"
+                :title="apiKeyForJob(row) ? t('batchImage.actions.downloadZip') : unavailableKeyHint"
                 @click="downloadJob(row)"
               >
                 <Icon
@@ -371,7 +375,7 @@
 
         <div class="flex flex-wrap items-center justify-between gap-3">
           <h3 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('batchImage.detail.items') }}</h3>
-          <button type="button" class="btn btn-secondary btn-sm" :disabled="refreshing || loadingItems" @click="refreshDetail">
+          <button type="button" class="btn btn-secondary btn-sm" :disabled="refreshing || loadingItems || !keyForSelectedBatch()" @click="refreshDetail">
             <Icon name="refresh" size="sm" class="mr-1.5" :class="refreshing || loadingItems ? 'animate-spin' : ''" />
             {{ t('common.refresh') }}
           </button>
@@ -771,14 +775,14 @@ import {
   downloadBatchImageZip,
   getBatchImageItemContent,
   getBatchImageJob,
-  listBatchImageJobs,
+  listUserBatchImageJobs,
   listBatchImageItems,
   listBatchImageModels,
   saveBlob,
   submitBatchImageJob,
   type BatchImageItem,
   type BatchImageJob,
-  type BatchImageJobsListOptions,
+  type BatchImagePanelJobsListOptions,
   type BatchImageReferenceImage,
   type BatchImageStatus,
   type BatchImageSubmitItem,
@@ -787,7 +791,7 @@ import type { ApiKey } from '@/types'
 import type { Column } from '@/components/common/types'
 
 type BatchImageJobRow = Pick<BatchImageJob, 'id' | 'task_name' | 'parent_batch_id' | 'status' | 'model' | 'provider' | 'item_count' | 'success_count' | 'fail_count' | 'estimated_cost' | 'hold_amount' | 'actual_cost' | 'created_at' | 'downloaded_at'> & {
-  api_key_id: number
+  api_key_id: number | null
   api_key_name: string
   child_count: number
   is_child?: boolean
@@ -930,6 +934,11 @@ const promptPopover = reactive({
   style: {} as Record<string, string>,
 })
 let modelRequestSeq = 0
+let jobsRequestSeq = 0
+let jobsAbortController: AbortController | null = null
+let detailRequestSeq = 0
+let itemsRequestSeq = 0
+let disposed = false
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let previewCacheDBPromise: Promise<IDBDatabase | null> | null = null
 let previewCacheCleanupTimer: ReturnType<typeof setInterval> | null = null
@@ -949,19 +958,25 @@ const selectedApiKey = computed(() =>
   geminiApiKeys.value.find((key) => key.id === Number(form.apiKeyId)) || null,
 )
 
-const filteredApiKeys = computed(() => {
-  const selectedFilterID = Number(filters.apiKeyId || 0)
-  if (!selectedFilterID) return geminiApiKeys.value
-  return geminiApiKeys.value.filter(key => key.id === selectedFilterID)
+const apiKeyFilterOptions = computed<SelectOption[]>(() => {
+  const options = new Map(apiKeys.value.map(key => [String(key.id), key.name || 'API Key #' + key.id]))
+  for (const job of batchJobs.value) {
+    if (job.api_key_id && !options.has(String(job.api_key_id))) {
+      options.set(String(job.api_key_id), job.api_key_name)
+    }
+  }
+  if (filters.apiKeyId && !options.has(filters.apiKeyId)) {
+    options.set(filters.apiKeyId, 'API Key #' + filters.apiKeyId)
+  }
+  return [
+    { value: '', label: t('batchImage.filters.allApiKeys') },
+    ...Array.from(options, ([value, label]) => ({ value, label })),
+  ]
 })
 
-const apiKeyFilterOptions = computed<SelectOption[]>(() => [
-  { value: '', label: t('batchImage.filters.allApiKeys') },
-  ...geminiApiKeys.value.map(key => ({
-    value: String(key.id),
-    label: key.name || `API Key #${key.id}`,
-  })),
-])
+const unavailableKeyHint = computed(() => isZhLocale()
+  ? '原 API Key 当前不可用，历史记录仍可查看；详情、下载、取消、重试和删除操作已禁用。'
+  : 'The original API key is unavailable. History remains visible; detail, download, cancel, retry and delete actions are disabled.')
 
 const selectedRows = computed(() =>
   batchJobs.value.filter(job => selectedJobIds.value.has(job.id)),
@@ -983,8 +998,8 @@ const childrenByParent = computed(() => {
 
 const visibleBatchJobs = computed(() => {
   const rows: BatchImageJobRow[] = []
-  for (const job of batchJobs.value.filter(item => !item.parent_batch_id)) {
-    rows.push(job)
+  for (const job of batchJobs.value.filter(item => !item.parent_batch_id || !batchJobs.value.some(parent => parent.id === item.parent_batch_id))) {
+    rows.push(job.parent_batch_id ? { ...job, is_child: true } : job)
     if (expandedParentIds.value.has(job.id)) {
       rows.push(...(childrenByParent.value.get(job.id) || []).map(child => ({ ...child, is_child: true })))
     }
@@ -994,6 +1009,10 @@ const visibleBatchJobs = computed(() => {
 
 const selectedDownloadableRows = computed(() =>
   selectedRows.value.filter(job => canDownload(job)),
+)
+
+const selectedDeletableRows = computed(() =>
+  selectedRows.value.filter(job => canDeleteRecord(job)),
 )
 
 const allVisibleSelected = computed(() =>
@@ -1246,9 +1265,6 @@ async function loadApiKeys() {
     if (!selectedApiKey.value && geminiApiKeys.value.length > 0) {
       form.apiKeyId = geminiApiKeys.value[0].id
     }
-    if (filters.apiKeyId && !geminiApiKeys.value.some(key => String(key.id) === filters.apiKeyId)) {
-      filters.apiKeyId = ''
-    }
     if (!selectedApiKey.value) {
       availableBatchImageModels.value = []
       form.model = ''
@@ -1293,8 +1309,7 @@ async function loadAvailableModels() {
 }
 
 async function refreshPage() {
-  await loadApiKeys()
-  await loadBatchJobs()
+  await Promise.all([loadApiKeys(), loadBatchJobs()])
 }
 
 function applyFilters() {
@@ -1311,18 +1326,23 @@ function resetFilters() {
   applyFilters()
 }
 
-function listOptions(): BatchImageJobsListOptions {
-  const options: BatchImageJobsListOptions = {
-    limit: pagination.page_size,
-    cursor: String((pagination.page - 1) * pagination.page_size),
+function listOptions(): BatchImagePanelJobsListOptions {
+  const options: BatchImagePanelJobsListOptions = {
+    page: pagination.page,
+    pageSize: pagination.page_size,
   }
+  if (filters.apiKeyId) options.apiKeyId = Number(filters.apiKeyId)
   if (filters.taskName.trim()) options.taskName = filters.taskName.trim()
   if (filters.status) options.status = filters.status
   if (filters.downloaded) options.downloaded = filters.downloaded
   return options
 }
 
-function toJobRow(job: BatchImageJob, key = selectedApiKey.value): BatchImageJobRow {
+function toJobRow(job: BatchImageJob, key: ApiKey | null = null): BatchImageJobRow {
+  const apiKeyID = job.api_key_id !== undefined
+    ? job.api_key_id
+    : (key?.id ?? batchJobs.value.find(row => row.id === job.id)?.api_key_id ?? null)
+  const originalKey = apiKeys.value.find(item => item.id === apiKeyID)
   return {
     id: job.id,
     task_name: job.task_name || defaultTaskName(job.created_at),
@@ -1338,8 +1358,8 @@ function toJobRow(job: BatchImageJob, key = selectedApiKey.value): BatchImageJob
     actual_cost: job.actual_cost,
     created_at: job.created_at,
     downloaded_at: job.downloaded_at,
-    api_key_id: key?.id || 0,
-    api_key_name: key?.name || '',
+    api_key_id: apiKeyID,
+    api_key_name: originalKey?.name || (apiKeyID ? `API Key #${apiKeyID}` : ''),
     child_count: 0,
   }
 }
@@ -1495,38 +1515,34 @@ function copyPromptPopover() {
 }
 
 async function loadBatchJobs() {
-  const keys = filteredApiKeys.value
-  if (!keys.length) {
-    batchJobs.value = []
-    pagination.has_more = false
-    return
-  }
+  if (disposed) return
+  const requestID = ++jobsRequestSeq
+  jobsAbortController?.abort()
+  const controller = new AbortController()
+  jobsAbortController = controller
   loadingJobs.value = true
   closeMoreMenu()
   try {
-    const options = listOptions()
-    const results = await Promise.all(keys.map(async (key) => {
-      const result = await listBatchImageJobs(key.key, options)
-      return {
-        hasMore: Boolean(result.has_more),
-        rows: (result.data || []).map(job => toJobRow(job, key)),
-      }
-    }))
-    batchJobs.value = applyChildCounts(results
-      .flatMap(result => result.rows)
-      .sort((a, b) => b.created_at - a.created_at)
-      .slice(0, pagination.page_size))
-    pagination.has_more = results.some(result => result.hasMore)
+    const result = await listUserBatchImageJobs(listOptions(), controller.signal)
+    if (requestID !== jobsRequestSeq || controller.signal.aborted || disposed) return
+    batchJobs.value = applyChildCounts((result.items || []).map(job => toJobRow(job)))
+    pagination.page = result.page
+    pagination.page_size = result.page_size
+    pagination.has_more = Boolean(result.has_more)
     selectedJobIds.value = new Set([...selectedJobIds.value].filter(id => visibleBatchJobs.value.some(job => job.id === id)))
   } catch (error: any) {
+    if (requestID !== jobsRequestSeq || controller.signal.aborted || disposed) return
     appStore.showError(batchImageErrorMessage(error, batchImageText('loadJobsFailed')))
   } finally {
-    loadingJobs.value = false
+    if (requestID === jobsRequestSeq && !disposed) {
+      loadingJobs.value = false
+      jobsAbortController = null
+    }
   }
 }
 
-function upsertJob(job: BatchImageJob) {
-  const next = toJobRow(job)
+function upsertJob(job: BatchImageJob, key: ApiKey | null = null) {
+  const next = toJobRow(job, key)
   const index = batchJobs.value.findIndex(item => item.id === job.id)
   if (index >= 0) {
     const rows = [...batchJobs.value]
@@ -1578,6 +1594,11 @@ function resetCreateDraft() {
 }
 
 function closeDetail() {
+  ++detailRequestSeq
+  ++itemsRequestSeq
+  refreshing.value = false
+  loadingItems.value = false
+  stopPolling()
   closePromptPopover()
   currentJob.value = null
   selectedBatchId.value = ''
@@ -1587,11 +1608,7 @@ function closeDetail() {
 }
 
 function keyForSelectedBatch(): ApiKey | null {
-  if (selectedBatchApiKeyId.value) {
-    const key = geminiApiKeys.value.find(item => item.id === selectedBatchApiKeyId.value)
-    if (key) return key
-  }
-  return selectedApiKey.value
+  return availableKeyByID(selectedBatchApiKeyId.value)
 }
 
 function requireApiKey(): ApiKey | null {
@@ -1643,11 +1660,11 @@ async function submitJob() {
 	      },
 	      `sub2api-ui-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
 	    )
-	    currentJob.value = job
+	    currentJob.value = { ...job, api_key_id: key.id }
 	    selectedBatchId.value = job.id
 	    selectedBatchApiKeyId.value = key.id
 	    items.value = []
-	    upsertJob(job)
+	    upsertJob(job, key)
 	    showCreateModal.value = false
 	    resetCreateDraft()
 	    appStore.showSuccess(batchImageText('submitted'))
@@ -1661,19 +1678,25 @@ async function submitJob() {
 }
 
 async function refreshSelected() {
-  if (!selectedBatchId.value) return
-  const key = keyForSelectedBatch() || requireApiKey()
+  const batchId = selectedBatchId.value
+  if (!batchId || disposed || refreshing.value) return
+  const key = requireJobApiKey({ id: batchId, api_key_id: selectedBatchApiKeyId.value || null })
   if (!key) return
+  const requestID = ++detailRequestSeq
+  const listRequestID = jobsRequestSeq
   refreshing.value = true
   try {
-    const job = await getBatchImageJob(key.key, selectedBatchId.value)
-    currentJob.value = job
-    upsertJob(job)
+    const job = await getBatchImageJob(key.key, batchId)
+    if (requestID !== detailRequestSeq || selectedBatchId.value !== batchId || disposed) return
+    currentJob.value = { ...job, api_key_id: key.id }
+    if (listRequestID === jobsRequestSeq && batchJobs.value.some(row => row.id === job.id)) upsertJob(job, key)
     if (TERMINAL_STATUSES.has(job.status)) stopPolling()
+    else startPolling()
   } catch (error: any) {
+    if (requestID !== detailRequestSeq || selectedBatchId.value !== batchId || disposed) return
     appStore.showError(batchImageErrorMessage(error, batchImageText('refreshFailed')))
   } finally {
-    refreshing.value = false
+    if (requestID === detailRequestSeq && !disposed) refreshing.value = false
   }
 }
 
@@ -1686,21 +1709,16 @@ async function refreshDetail() {
 
 function selectJob(batchId: string) {
   const row = batchJobs.value.find(job => job.id === batchId)
-  if (row?.api_key_id && geminiApiKeys.value.some(key => key.id === row.api_key_id)) {
-    form.apiKeyId = row.api_key_id
-    selectedBatchApiKeyId.value = row.api_key_id
-  } else {
-    selectedBatchApiKeyId.value = 0
-  }
+  if (!row || !requireJobApiKey(row)) return
+  closeDetail()
+  selectedBatchApiKeyId.value = row.api_key_id || 0
   selectedBatchId.value = batchId
-  currentJob.value = null
-  items.value = []
   void refreshSelected()
   void loadItems()
 }
 
 function startPolling() {
-  stopPolling()
+  if (pollTimer !== null || disposed) return
   pollTimer = setInterval(() => {
     if (!currentJob.value || TERMINAL_STATUSES.has(currentJob.value.status)) {
       stopPolling()
@@ -1717,17 +1735,17 @@ function stopPolling() {
   }
 }
 
-function canCancel(job: Pick<BatchImageJob, 'status'>) {
-  return !TERMINAL_STATUSES.has(job.status)
+function canCancel(job: Pick<BatchImageJob, 'id' | 'status'>) {
+  return Boolean(apiKeyForJob(job)) && !TERMINAL_STATUSES.has(job.status)
 }
 
-function canDownload(job: Pick<BatchImageJob, 'status' | 'success_count'>) {
-  return job.status === 'completed' && job.success_count > 0
+function canDownload(job: Pick<BatchImageJob, 'id' | 'status' | 'success_count'>) {
+  return Boolean(apiKeyForJob(job)) && job.status === 'completed' && job.success_count > 0
 }
 
-function canRetry(job: Pick<BatchImageJob, 'status' | 'fail_count'>) {
+function canRetry(job: Pick<BatchImageJob, 'id' | 'status' | 'fail_count'>) {
   const display = 'id' in job ? displayJob(job as BatchImageJob) : job
-  return TERMINAL_STATUSES.has(display.status) && display.fail_count > 0
+  return Boolean(apiKeyForJob(job)) && TERMINAL_STATUSES.has(display.status) && display.fail_count > 0
 }
 
 function isDownloadingJob(batchId: string) {
@@ -1740,11 +1758,23 @@ function applyJobApiKey(job: BatchImageJobRow | Pick<BatchImageJob, 'id'>) {
   }
 }
 
-function apiKeyForJob(job: BatchImageJobRow | Pick<BatchImageJob, 'id'>): ApiKey | null {
-  if ('api_key_id' in job && job.api_key_id) {
-    return geminiApiKeys.value.find(key => key.id === job.api_key_id) || null
-  }
-  return selectedApiKey.value
+function availableKeyByID(apiKeyID: number | null | undefined): ApiKey | null {
+  return apiKeys.value.find(key => key.id === apiKeyID && key.status === 'active' && Boolean(key.key)) || null
+}
+
+function apiKeyForJob(job: Pick<BatchImageJob, 'id' | 'api_key_id'>): ApiKey | null {
+  // A known missing original key must never inherit the create form's current key.
+  const apiKeyID = job.api_key_id !== undefined
+    ? job.api_key_id
+    : (batchJobs.value.find(row => row.id === job.id)?.api_key_id
+      ?? (selectedBatchId.value === job.id ? selectedBatchApiKeyId.value : null))
+  return availableKeyByID(apiKeyID)
+}
+
+function requireJobApiKey(job: Pick<BatchImageJob, 'id' | 'api_key_id'>): ApiKey | null {
+  const key = apiKeyForJob(job)
+  if (!key) appStore.showError(unavailableKeyHint.value)
+  return key
 }
 
 function toggleJobSelection(batchId: string, checked: boolean) {
@@ -1763,20 +1793,20 @@ function toggleAllVisible(checked: boolean) {
   selectedJobIds.value = next
 }
 
-function canDeleteRecord(job: Pick<BatchImageJob, 'status'>) {
-  return TERMINAL_STATUSES.has(job.status)
+function canDeleteRecord(job: Pick<BatchImageJob, 'id' | 'status'>) {
+  return Boolean(apiKeyForJob(job)) && TERMINAL_STATUSES.has(job.status)
 }
 
 async function cancelSelected() {
   if (!currentJob.value) return
-  const key = keyForSelectedBatch() || requireApiKey()
+  const key = requireJobApiKey({ id: selectedBatchId.value, api_key_id: selectedBatchApiKeyId.value || null })
   if (!key) return
   if (!window.confirm(batchImageText('cancelConfirm'))) return
   cancelling.value = true
   try {
     const job = await cancelBatchImageJob(key.key, currentJob.value.id)
-    currentJob.value = job
-    upsertJob(job)
+    currentJob.value = { ...job, api_key_id: key.id }
+    upsertJob(job, key)
     appStore.showSuccess(batchImageText('cancelled'))
   } catch (error: any) {
     appStore.showError(batchImageErrorMessage(error, batchImageText('cancelFailed')))
@@ -1798,7 +1828,7 @@ async function retrySelected() {
 async function retryFailedJob(job: BatchImageJobRow | BatchImageJob) {
   if (!canRetry(job) || retryingBatchId.value) return
   closeMoreMenu()
-  const key = apiKeyForJob(job) || keyForSelectedBatch() || requireApiKey()
+  const key = requireJobApiKey(job)
   if (!key) return
   retryingBatchId.value = job.id
   try {
@@ -1824,11 +1854,11 @@ async function retryFailedJob(job: BatchImageJobRow | BatchImageJob) {
       },
       `sub2api-ui-retry-${job.id}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
     )
-    currentJob.value = retryJob
+    currentJob.value = { ...retryJob, api_key_id: key.id }
     selectedBatchId.value = retryJob.id
     selectedBatchApiKeyId.value = key.id
     items.value = []
-    upsertJob(retryJob)
+    upsertJob(retryJob, key)
     if (retryJob.parent_batch_id) {
       expandedParentIds.value = new Set([...expandedParentIds.value, retryJob.parent_batch_id])
     }
@@ -1863,7 +1893,7 @@ async function downloadJob(job: (BatchImageJobRow | Pick<BatchImageJob, 'id'>)) 
   if (downloading.value) return
   closeMoreMenu()
   applyJobApiKey(job)
-  const key = apiKeyForJob(job) || requireApiKey()
+  const key = requireJobApiKey(job)
   if (!key) return
   downloading.value = true
   downloadingBatchId.value = job.id
@@ -1921,7 +1951,7 @@ async function deleteJob(job: BatchImageJobRow) {
 }
 
 async function deleteSelectedJobs() {
-  const rows = selectedRows.value.filter(job => canDeleteRecord(job))
+  const rows = selectedDeletableRows.value
   if (bulkDeleting.value || rows.length === 0) return
   if (!window.confirm(batchImageText('deleteSelectedConfirm'))) return
   bulkDeleting.value = true
@@ -2189,9 +2219,10 @@ async function loadPreviewImageSource(blob: Blob): Promise<{ image: PreviewImage
 
 async function loadItems() {
   const batchId = selectedBatchId.value || currentJob.value?.id || ''
-  if (!batchId) return
-  const key = keyForSelectedBatch() || requireApiKey()
+  if (!batchId || disposed) return
+  const key = requireJobApiKey({ id: batchId, api_key_id: selectedBatchApiKeyId.value || null })
   if (!key) return
+  const requestID = ++itemsRequestSeq
   loadingItems.value = true
   try {
     clearItemPreviews()
@@ -2204,19 +2235,21 @@ async function loadItems() {
         source_task_name: detailSourceName(job, batchId),
       }))
     }))
+    if (requestID !== itemsRequestSeq || selectedBatchId.value !== batchId || disposed) return
     const detailItems = results.flat()
     items.value = detailItems
     void hydrateCachedItemPreviews(detailItems)
   } catch (error: any) {
+    if (requestID !== itemsRequestSeq || selectedBatchId.value !== batchId || disposed) return
     appStore.showError(batchImageErrorMessage(error, batchImageText('loadItemsFailed')))
   } finally {
-    loadingItems.value = false
+    if (requestID === itemsRequestSeq && !disposed) loadingItems.value = false
   }
 }
 
 function detailJobsForBatch(batchId: string): BatchImageJobRow[] {
   const row = batchJobs.value.find(job => job.id === batchId)
-  const base = row || (currentJob.value && currentJob.value.id === batchId ? toJobRow(currentJob.value, keyForSelectedBatch() || selectedApiKey.value) : null)
+  const base = row || (currentJob.value && currentJob.value.id === batchId ? toJobRow(currentJob.value, keyForSelectedBatch()) : null)
   if (!base) return []
   if (base.parent_batch_id) return [base]
   return [base, ...(childrenByParent.value.get(base.id) || [])]
@@ -2232,7 +2265,7 @@ async function loadItemPreview(item: BatchImageItem) {
   const batchId = item.batch_id || selectedBatchId.value || currentJob.value?.id || ''
   const previewKey = itemPreviewKey(item)
   if (!batchId || !canLoadItemPreview(item) || (itemPreviewUrls[previewKey] && !previewErrorIds.value.has(previewKey))) return
-  const key = keyForSelectedBatch() || requireApiKey()
+  const key = requireJobApiKey({ id: selectedBatchId.value, api_key_id: selectedBatchApiKeyId.value || null })
   if (!key) return
   const cacheKey = previewCacheKey(batchId, item.custom_id, 0)
   previewLoadingIds.value = new Set([...previewLoadingIds.value, previewKey])
@@ -2635,6 +2668,12 @@ watch(
 )
 
 onBeforeUnmount(() => {
+  disposed = true
+  ++jobsRequestSeq
+  ++detailRequestSeq
+  ++itemsRequestSeq
+  ++modelRequestSeq
+  jobsAbortController?.abort()
   stopPolling()
   if (previewCacheCleanupTimer) {
     clearInterval(previewCacheCleanupTimer)

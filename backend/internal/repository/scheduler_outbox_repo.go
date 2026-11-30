@@ -4,30 +4,98 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"strconv"
 	"time"
 
+	"github.com/Wei-Shaw/sub2api/internal/config"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type schedulerOutboxRepository struct {
-	db *sql.DB
+	db          *sql.DB
+	openLeaseDB func() (*sql.DB, error)
 }
 
 type schedulerOutboxCleanupLease struct {
-	conn *sql.Conn
+	conn    *sql.Conn
+	ownedDB *sql.DB
+	lockKey string
 }
 
-const schedulerOutboxDefaultCleanSize = 5000
+const (
+	schedulerOutboxDefaultCleanSize = 5000
+	schedulerOutboxPollLockKey      = "scheduler_outbox_poll"
+	schedulerOutboxCleanupLockKey   = "scheduler_outbox_cleanup"
+)
 
-func NewSchedulerOutboxRepository(db *sql.DB) service.SchedulerOutboxRepository {
-	return &schedulerOutboxRepository{db: db}
+// Config is optional for existing callers using externally managed test pools.
+// Production injects it so session locks never reserve a business-pool connection.
+func NewSchedulerOutboxRepository(db *sql.DB, configs ...*config.Config) service.SchedulerOutboxRepository {
+	r := &schedulerOutboxRepository{db: db}
+	if len(configs) > 0 && configs[0] != nil {
+		dsn := configs[0].Database.DSNWithTimezone(configs[0].Timezone)
+		r.openLeaseDB = func() (*sql.DB, error) {
+			connector, err := pq.NewConnector(dsn)
+			if err != nil {
+				return nil, err
+			}
+			leaseDB := sql.OpenDB(connector)
+			leaseDB.SetMaxOpenConns(1)
+			leaseDB.SetMaxIdleConns(0)
+			return leaseDB, nil
+		}
+	}
+	return r
 }
 
-func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context, afterID int64, limit int) ([]service.SchedulerOutboxEvent, error) {
+func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context, _ int64, limit int) ([]service.SchedulerOutboxEvent, error) {
+	return r.ListPending(ctx, limit)
+}
+
+func (r *schedulerOutboxRepository) FirstCreatedAtAfter(ctx context.Context, _ int64) (time.Time, bool, error) {
+	return r.FirstPendingCreatedAt(ctx)
+}
+
+func (r *schedulerOutboxRepository) MaxID(ctx context.Context) (int64, error) {
+	var maxID int64
+	if err := r.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM scheduler_outbox").Scan(&maxID); err != nil {
+		return 0, err
+	}
+	return maxID, nil
+}
+
+func (r *schedulerOutboxRepository) DeleteConsumedUpTo(ctx context.Context, _ int64, limit int) (int64, error) {
+	return r.DeleteProcessed(ctx, limit)
+}
+
+func (r *schedulerOutboxRepository) TryAcquireCleanupLock(ctx context.Context) (service.SchedulerOutboxLease, bool, error) {
+	return r.tryAcquireLock(ctx, schedulerOutboxCleanupLockKey)
+}
+
+func (l *schedulerOutboxCleanupLease) Release() {
+	if l == nil || l.conn == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := l.conn.ExecContext(ctx, "SELECT pg_advisory_unlock(hashtext($1))", l.lockKey); err != nil {
+		// Never return a possibly locked session to an externally managed pool.
+		_ = l.conn.Raw(func(any) error { return driver.ErrBadConn })
+	}
+	_ = l.conn.Close()
+	l.conn = nil
+	if l.ownedDB != nil {
+		_ = l.ownedDB.Close()
+		l.ownedDB = nil
+	}
+}
+
+func (r *schedulerOutboxRepository) ListPending(ctx context.Context, limit int) ([]service.SchedulerOutboxEvent, error) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -35,38 +103,31 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 		WITH selected AS MATERIALIZED (
 			SELECT id, event_type, account_id, group_id, payload, created_at
 			FROM scheduler_outbox
-			WHERE id > $1
+			WHERE processed_at IS NULL
 			ORDER BY id ASC
-			LIMIT $2
+			LIMIT $1
 			FOR UPDATE
 		), released AS (
 			UPDATE scheduler_outbox AS o
 			SET dedup_key = NULL
 			FROM selected AS s
-			WHERE o.id = s.id
-				AND o.dedup_key IS NOT NULL
+			WHERE o.id = s.id AND o.dedup_key IS NOT NULL
 			RETURNING o.id
 		)
 		SELECT s.id, s.event_type, s.account_id, s.group_id, s.payload, s.created_at
 		FROM selected AS s
 		CROSS JOIN (SELECT COUNT(*) FROM released) AS release_barrier
 		ORDER BY s.id ASC
-	`, afterID, limit)
+	`, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		_ = rows.Close()
-	}()
-
+	defer func() { _ = rows.Close() }()
 	events := make([]service.SchedulerOutboxEvent, 0, limit)
 	for rows.Next() {
-		var (
-			payloadRaw []byte
-			accountID  sql.NullInt64
-			groupID    sql.NullInt64
-			event      service.SchedulerOutboxEvent
-		)
+		var payloadRaw []byte
+		var accountID, groupID sql.NullInt64
+		var event service.SchedulerOutboxEvent
 		if err := rows.Scan(&event.ID, &event.EventType, &accountID, &groupID, &payloadRaw, &event.CreatedAt); err != nil {
 			return nil, err
 		}
@@ -93,15 +154,33 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 	return events, nil
 }
 
-func (r *schedulerOutboxRepository) FirstCreatedAtAfter(ctx context.Context, afterID int64) (time.Time, bool, error) {
+func (r *schedulerOutboxRepository) Ack(ctx context.Context, id int64) error {
+	if id <= 0 {
+		return fmt.Errorf("invalid scheduler outbox event id %d", id)
+	}
+	var ackedID int64
+	err := r.db.QueryRowContext(ctx, `
+		UPDATE scheduler_outbox
+		SET processed_at = COALESCE(processed_at, NOW()), dedup_key = NULL
+		WHERE id = $1
+		RETURNING id
+	`, id).Scan(&ackedID)
+	if err != nil {
+		return err
+	}
+	if ackedID != id {
+		return fmt.Errorf("scheduler outbox ack returned unexpected id %d for %d", ackedID, id)
+	}
+	return nil
+}
+
+func (r *schedulerOutboxRepository) FirstPendingCreatedAt(ctx context.Context) (time.Time, bool, error) {
 	var createdAt time.Time
 	err := r.db.QueryRowContext(ctx, `
-		SELECT created_at
-		FROM scheduler_outbox
-		WHERE id > $1
-		ORDER BY id ASC
-		LIMIT 1
-	`, afterID).Scan(&createdAt)
+		SELECT created_at FROM scheduler_outbox
+		WHERE processed_at IS NULL
+		ORDER BY id ASC LIMIT 1
+	`).Scan(&createdAt)
 	if err == sql.ErrNoRows {
 		return time.Time{}, false, nil
 	}
@@ -111,52 +190,57 @@ func (r *schedulerOutboxRepository) FirstCreatedAtAfter(ctx context.Context, aft
 	return createdAt, true, nil
 }
 
-func (r *schedulerOutboxRepository) MaxID(ctx context.Context) (int64, error) {
-	var maxID int64
-	if err := r.db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM scheduler_outbox").Scan(&maxID); err != nil {
-		return 0, err
-	}
-	return maxID, nil
-}
-
-func (r *schedulerOutboxRepository) DeleteConsumedUpTo(ctx context.Context, watermark int64, limit int) (int64, error) {
-	if watermark <= 0 {
-		return 0, nil
-	}
+func (r *schedulerOutboxRepository) DeleteProcessed(ctx context.Context, limit int) (int64, error) {
 	if limit <= 0 {
 		limit = schedulerOutboxDefaultCleanSize
 	}
-	// created_at < NOW() - INTERVAL '10 seconds' 防御 PG 序列号在事务内提前分配但
-	// 提交延迟的竞争：若某 Tx 在 watermark 推进前持有 id=N（未提交），watermark
-	// 跨过 N 后该 Tx 才提交，此时 row N 已经"低于 watermark"但从未被 poll；10s
-	// 宽限期让此类慢事务有机会提交后被消费，再被 cleanup 删除。
 	result, err := r.db.ExecContext(ctx, `
 		WITH doomed AS (
-			SELECT id
-			FROM scheduler_outbox
-			WHERE id <= $1
+			SELECT id FROM scheduler_outbox
+			WHERE processed_at IS NOT NULL
 				AND created_at < NOW() - INTERVAL '10 seconds'
-			ORDER BY id ASC
-			LIMIT $2
+				AND processed_at < NOW() - INTERVAL '10 seconds'
+			ORDER BY id ASC LIMIT $1
 		)
-		DELETE FROM scheduler_outbox o
-		USING doomed d
-		WHERE o.id = d.id
-	`, watermark, limit)
+		DELETE FROM scheduler_outbox o USING doomed d WHERE o.id = d.id
+	`, limit)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected()
 }
 
-func (r *schedulerOutboxRepository) TryAcquireCleanupLock(ctx context.Context) (service.SchedulerOutboxCleanupLease, bool, error) {
-	conn, err := r.db.Conn(ctx)
+func (r *schedulerOutboxRepository) TryAcquirePollLock(ctx context.Context) (service.SchedulerOutboxLease, bool, error) {
+	return r.tryAcquireLock(ctx, schedulerOutboxPollLockKey)
+}
+
+func (r *schedulerOutboxRepository) tryAcquireLock(ctx context.Context, lockKey string) (service.SchedulerOutboxLease, bool, error) {
+	leaseDB := r.db
+	var ownedDB *sql.DB
+	if r.openLeaseDB != nil {
+		var err error
+		leaseDB, err = r.openLeaseDB()
+		if err != nil {
+			return nil, false, err
+		}
+		ownedDB = leaseDB
+	}
+	// Close a dedicated source on every unsuccessful acquisition, including
+	// context cancellation. Successful leases close it on Release.
+	handedOff := false
+	defer func() {
+		if !handedOff && ownedDB != nil {
+			_ = ownedDB.Close()
+		}
+	}()
+	conn, err := leaseDB.Conn(ctx)
 	if err != nil {
 		return nil, false, err
 	}
-
 	var acquired bool
-	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtext('scheduler_outbox_cleanup'))").Scan(&acquired); err != nil {
+	if err := conn.QueryRowContext(ctx, "SELECT pg_try_advisory_lock(hashtext($1))", lockKey).Scan(&acquired); err != nil {
+		// A failed response may follow a successful server-side acquisition.
+		_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		_ = conn.Close()
 		return nil, false, err
 	}
@@ -164,18 +248,8 @@ func (r *schedulerOutboxRepository) TryAcquireCleanupLock(ctx context.Context) (
 		_ = conn.Close()
 		return nil, false, nil
 	}
-	return &schedulerOutboxCleanupLease{conn: conn}, true, nil
-}
-
-func (l *schedulerOutboxCleanupLease) Release() {
-	if l == nil || l.conn == nil {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_, _ = l.conn.ExecContext(ctx, "SELECT pg_advisory_unlock(hashtext('scheduler_outbox_cleanup'))")
-	_ = l.conn.Close()
-	l.conn = nil
+	handedOff = true
+	return &schedulerOutboxCleanupLease{conn: conn, ownedDB: ownedDB, lockKey: lockKey}, true, nil
 }
 
 func enqueueSchedulerOutbox(ctx context.Context, exec sqlExecutor, eventType string, accountID *int64, groupID *int64, payload any) error {

@@ -1,0 +1,9 @@
+{
+  "mode": "off",
+  "rules": [
+    {
+      "pattern": "\r\n",
+      "replacement": "\n"
+    }
+  ]
+}

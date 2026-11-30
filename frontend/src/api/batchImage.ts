@@ -1,4 +1,4 @@
-import { buildGatewayUrl } from './client'
+import { apiClient, buildGatewayUrl } from './client'
 
 export type BatchImageStatus =
   | 'queued'
@@ -42,6 +42,7 @@ export interface BatchImageSubmitRequest {
 export interface BatchImageJob {
   id: string
   object: string
+  api_key_id?: number | null
   task_name: string
   parent_batch_id?: string | null
   status: BatchImageStatus
@@ -86,6 +87,43 @@ export interface BatchImageJobsResponse {
   object: string
   data: BatchImageJob[]
   has_more: boolean
+}
+
+export interface BatchImagePanelJob extends BatchImageJob {
+  api_key_id: number | null
+}
+
+export interface BatchImagePanelJobsResponse {
+  items: BatchImagePanelJob[]
+  page: number
+  page_size: number
+  has_more: boolean
+}
+
+export interface BatchImagePanelJobsListOptions extends Omit<BatchImageJobsListOptions, 'limit' | 'cursor'> {
+  page?: number
+  pageSize?: number
+  apiKeyId?: number
+}
+
+export async function listUserBatchImageJobs(
+  options: BatchImagePanelJobsListOptions = {},
+  signal?: AbortSignal,
+): Promise<BatchImagePanelJobsResponse> {
+  const { data } = await apiClient.get<BatchImagePanelJobsResponse>('/user/batch-image-jobs', {
+    params: {
+      page: options.page || 1,
+      page_size: options.pageSize || 20,
+      api_key_id: options.apiKeyId,
+      status: options.status || undefined,
+      task_name: options.taskName || undefined,
+      downloaded: options.downloaded || undefined,
+      from: options.from || undefined,
+      to: options.to || undefined,
+    },
+    signal,
+  })
+  return data
 }
 
 export interface BatchImageModel {

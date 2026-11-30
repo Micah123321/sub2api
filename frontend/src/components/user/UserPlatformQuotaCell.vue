@@ -1,5 +1,8 @@
 <template>
-  <span v-if="props.quotas === undefined" class="text-xs text-gray-400 dark:text-gray-500">…</span>
+  <span v-if="props.error" class="text-xs text-red-500 dark:text-red-400">
+    {{ t('admin.users.platformQuota.loadFailed') }}
+  </span>
+  <span v-else-if="props.quotas === undefined" class="text-xs text-gray-400 dark:text-gray-500">…</span>
   <span v-else-if="configured.length === 0" class="text-xs text-gray-400 dark:text-gray-500">
     {{ t('admin.users.platformQuota.cellNotConfigured') }}
   </span>
@@ -29,12 +32,17 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
-import type { PlatformQuotaItem, PlatformQuotaPlatform } from '@/api/admin/users'
+import type { PlatformQuotaItem } from '@/api/admin/users'
+import { listPlatformIds } from '@/constants/platformCatalog'
 
-const props = defineProps<{ quotas?: PlatformQuotaItem[] }>()
+const props = defineProps<{ quotas?: PlatformQuotaItem[]; error?: boolean }>()
 const { t } = useI18n()
 
-const PLATFORM_ORDER: PlatformQuotaPlatform[] = ['anthropic', 'openai', 'gemini', 'antigravity', 'grok']
+// 按平台清单顺序展示；未登记的平台排在最后。
+function platformRank(platform: string): number {
+  const index = listPlatformIds().indexOf(platform)
+  return index === -1 ? Number.MAX_SAFE_INTEGER : index
+}
 
 // 仅展示「至少一档限额非空」的平台（配额列，非用量列）
 const configured = computed(() => {
@@ -47,7 +55,7 @@ const configured = computed(() => {
         q.monthly_limit_usd != null
     )
     .slice()
-    .sort((a, b) => PLATFORM_ORDER.indexOf(a.platform) - PLATFORM_ORDER.indexOf(b.platform))
+    .sort((a, b) => platformRank(a.platform) - platformRank(b.platform))
 })
 
 // 去尾零、最多 2 位小数：100→"100"，90.5→"90.5"，0.42→"0.42"
