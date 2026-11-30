@@ -160,7 +160,7 @@ func decodePlusUsageAlerts(body io.Reader) (sendPlusUsageAlertsRequest, error) {
 
 func renderPlusUsageAlerts(alerts []plusUsageAlert) string {
 	var body strings.Builder
-	body.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"></head><body><h2>Plus号池用量告警</h2><p>以下号池用量已达到或超过 95%。5h 平均用量排除 7d 用量已达到或超过 100% 的账号；7d 整体利用率按号池统计。</p><table><thead><tr><th>统计口径</th><th>整体百分比</th><th>计入账号数</th><th>已用 / 总容量（单位）</th><th>剩余单位</th></tr></thead><tbody>`)
+	_, _ = body.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"></head><body><h2>Plus号池用量告警</h2><p>以下号池用量已达到或超过 95%。5h 平均用量排除 7d 用量已达到或超过 100% 的账号；7d 整体利用率按号池统计。</p><table><thead><tr><th>统计口径</th><th>整体百分比</th><th>计入账号数</th><th>已用 / 总容量（单位）</th><th>剩余单位</th></tr></thead><tbody>`)
 	for _, alert := range alerts {
 		window := "5h平均用量"
 		if alert.Window == "7d" {
@@ -172,6 +172,6 @@ func renderPlusUsageAlerts(alerts []plusUsageAlert) string {
 			strconv.FormatFloat(alert.CapacityUnits, 'f', -1, 64),
 			strconv.FormatFloat(math.Max(0, alert.CapacityUnits-alert.UsedUnits), 'f', -1, 64))
 	}
-	body.WriteString("</tbody></table><p>此邮件由系统自动发送。</p></body></html>")
+	_, _ = body.WriteString("</tbody></table><p>此邮件由系统自动发送。</p></body></html>")
 	return body.String()
 }

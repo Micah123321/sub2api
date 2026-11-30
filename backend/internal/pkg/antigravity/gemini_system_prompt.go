@@ -39,28 +39,28 @@ func ApplyGeminiSystemPrompt(body []byte, mode string) ([]byte, error) {
 	}
 	var request map[string]json.RawMessage
 	if err := json.Unmarshal(body, &request); err != nil || request == nil {
-		return nil, fmt.Errorf("Gemini request must be an object")
+		return nil, fmt.Errorf("gemini request must be an object")
 	}
 	system := map[string]json.RawMessage{}
 	if raw, ok := request["systemInstruction"]; ok && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &system); err != nil || system == nil {
-			return nil, fmt.Errorf("Gemini systemInstruction must be an object")
+			return nil, fmt.Errorf("gemini systemInstruction must be an object")
 		}
 	}
 	var parts []json.RawMessage
 	if raw, ok := system["parts"]; ok {
 		if err := json.Unmarshal(raw, &parts); err != nil {
-			return nil, fmt.Errorf("Gemini system parts must be an array")
+			return nil, fmt.Errorf("gemini system parts must be an array")
 		}
 	}
 	var contents []json.RawMessage
 	if raw, ok := request["contents"]; ok {
 		if err := json.Unmarshal(raw, &contents); err != nil {
-			return nil, fmt.Errorf("Gemini contents must be an array")
+			return nil, fmt.Errorf("gemini contents must be an array")
 		}
 	}
 	if len(contents) == 0 {
-		return nil, fmt.Errorf("Gemini contents must contain a conversation")
+		return nil, fmt.Errorf("gemini contents must contain a conversation")
 	}
 	// Recognize only the complete adapter header, never arbitrary identity substrings.
 	if len(parts) > 0 {
@@ -80,7 +80,7 @@ func ApplyGeminiSystemPrompt(body []byte, mode string) ([]byte, error) {
 				if len(contents) >= 3 && json.Unmarshal(contents[0], &instructions) == nil && instructions.Role == "user" && len(instructions.Parts) > 0 && json.Unmarshal(contents[1], &ack) == nil && ack.Role == "model" && len(ack.Parts) == 1 && geminiPartText(ack.Parts[0]) == geminiInstructionAck {
 					return body, nil
 				}
-				return nil, fmt.Errorf("Gemini adapter instruction history is incomplete")
+				return nil, fmt.Errorf("gemini adapter instruction history is incomplete")
 			}
 		}
 	}

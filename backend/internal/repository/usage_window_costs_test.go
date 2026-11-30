@@ -54,8 +54,10 @@ func TestUsageWindowCostsExactInclusiveDatabaseBounds(t *testing.T) {
 	// These comparisons are executed by PostgreSQL against its native microsecond
 	// timestamp, never against Date.parse-truncated log timestamps in the panel.
 	require.Contains(t, query, "ul.created_at >= w.start_at AND ul.created_at <= w.end_at")
-	start := args[2].(time.Time)
-	end := args[3].(time.Time)
+	start, ok := args[2].(time.Time)
+	require.True(t, ok)
+	end, ok := args[3].(time.Time)
+	require.True(t, ok)
 	for _, tc := range []struct {
 		at       time.Time
 		included bool

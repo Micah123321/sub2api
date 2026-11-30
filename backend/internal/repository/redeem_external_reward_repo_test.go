@@ -20,7 +20,9 @@ func newExternalRewardRepoMock(t *testing.T) (*redeemCodeRepository, sqlmock.Sql
 	require.NoError(t, err)
 	client := dbent.NewClient(dbent.Driver(entsql.OpenDB(dialect.Postgres, db)))
 	t.Cleanup(func() { _ = client.Close() })
-	return NewRedeemCodeRepository(client).(*redeemCodeRepository), mock
+	repo, ok := NewRedeemCodeRepository(client).(*redeemCodeRepository)
+	require.True(t, ok)
+	return repo, mock
 }
 func externalRewardRows() *sqlmock.Rows {
 	return sqlmock.NewRows([]string{"id", "code", "type", "value", "status", "expires_at", "used_at", "amount_cents"})

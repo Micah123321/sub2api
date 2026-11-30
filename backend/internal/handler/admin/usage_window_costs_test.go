@@ -84,7 +84,11 @@ func TestUsageWindowCostsRequiresAdmin(t *testing.T) {
 func TestUsageWindowCostsRejectsInvalidRequests(t *testing.T) {
 	var body map[string]any
 	require.NoError(t, json.Unmarshal([]byte(validWindowCostBody), &body))
-	window := body["windows"].([]any)[0].(map[string]any)
+	windows, ok := body["windows"].([]any)
+	require.True(t, ok)
+	require.Len(t, windows, 1)
+	window, ok := windows[0].(map[string]any)
+	require.True(t, ok)
 	requests := []string{
 		"{}", `{"windows":[]}`, "null", "[]", validWindowCostBody + "{}",
 		strings.Replace(validWindowCostBody, `"account_id":7`, `"account_id":0`, 1),

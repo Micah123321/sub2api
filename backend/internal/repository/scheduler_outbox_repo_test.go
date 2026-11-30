@@ -234,7 +234,8 @@ func TestSchedulerOutboxIndependentLeasesLeaveSmallBusinessPoolAvailable(t *test
 func TestSchedulerOutboxConfiguredLeaseSourceOpensLazily(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Timezone = "UTC"
-	repo := NewSchedulerOutboxRepository(nil, cfg).(*schedulerOutboxRepository)
+	repo, ok := NewSchedulerOutboxRepository(nil, cfg).(*schedulerOutboxRepository)
+	require.True(t, ok)
 	require.NotNil(t, repo.openLeaseDB)
 	leaseDB, err := repo.openLeaseDB()
 	require.NoError(t, err)

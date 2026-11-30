@@ -24,7 +24,7 @@ func AdaptAntigravityGeminiRequest(body []byte, mappedModel, effort string) ([]b
 		return nil, fmt.Errorf("decode Gemini request: %w", err)
 	}
 	if req == nil {
-		return nil, fmt.Errorf("Gemini request must be an object")
+		return nil, fmt.Errorf("gemini request must be an object")
 	}
 	changed := false
 	_, isGemini4 := antigravity.ResolveGemini4ThinkingConfig(model, "", nil)

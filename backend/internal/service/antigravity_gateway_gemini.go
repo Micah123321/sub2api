@@ -130,13 +130,13 @@ func (s *AntigravityGatewayService) ForwardGemini(ctx context.Context, c *gin.Co
 	prepareBody := func(model string) ([]byte, error) {
 		preparedBody, err := prepareAntigravityGeminiRequest(body, model, "", geminiOptions)
 		if err != nil {
-			return nil, fmt.Errorf("Invalid Gemini request")
+			return nil, fmt.Errorf("invalid Gemini request")
 		}
 		injectedBody := preparedBody
 		if !nativeGeminiSystemPrompt(model, geminiOptions) {
 			injectedBody, err = injectIdentityPatchToGeminiRequest(preparedBody)
 			if err != nil {
-				return nil, fmt.Errorf("Invalid request body")
+				return nil, fmt.Errorf("invalid request body")
 			}
 		}
 
