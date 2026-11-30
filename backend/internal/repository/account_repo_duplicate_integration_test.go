@@ -4,6 +4,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"testing"
 	"time"
@@ -47,9 +48,35 @@ func TestCreateWithAccountGroupsPersistsPausedCopyAtomically(t *testing.T) {
 	var priority int
 	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT priority FROM account_groups WHERE account_id = $1 AND group_id = $2", success.ID, group.ID).Scan(&priority))
 	require.Equal(t, 37, priority)
-	var outboxCount int
-	require.NoError(t, integrationDB.QueryRowContext(ctx, "SELECT COUNT(*) FROM scheduler_outbox WHERE account_id = $1", success.ID).Scan(&outboxCount))
-	require.Equal(t, 1, outboxCount)
+	rows, err := integrationDB.QueryContext(ctx, "SELECT event_type, payload, processed_at IS NULL FROM scheduler_outbox WHERE account_id = $1", success.ID)
+	require.NoError(t, err)
+	defer func() { _ = rows.Close() }()
+	var targetGroups []int64
+	for rows.Next() {
+		var eventType string
+		var raw []byte
+		var pending bool
+		require.NoError(t, rows.Scan(&eventType, &raw, &pending))
+		require.Equal(t, service.SchedulerOutboxEventAccountChanged, eventType)
+		require.True(t, pending)
+		var payload struct {
+			GroupIDs []int64  `json:"group_ids"`
+			Buckets  []string `json:"scheduler_buckets"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &payload))
+		require.Len(t, payload.GroupIDs, 1)
+		targetGroup := payload.GroupIDs[0]
+		targetGroups = append(targetGroups, targetGroup)
+		var expectedBuckets []string
+		for _, mode := range []string{service.SchedulerModeSingle, service.SchedulerModeForced, service.SchedulerModeMixed} {
+			expectedBuckets = append(expectedBuckets, (service.SchedulerBucket{GroupID: targetGroup, Platform: service.PlatformAnthropic, Mode: mode}).String())
+		}
+		require.ElementsMatch(t, expectedBuckets, payload.Buckets)
+	}
+	require.NoError(t, rows.Err())
+	require.NoError(t, rows.Close())
+	// Both grouped and default snapshots must be invalidated in the same commit.
+	require.ElementsMatch(t, []int64{group.ID, 0}, targetGroups)
 
 	failure := &service.Account{
 		Name:        fmt.Sprintf("duplicate-failure-%d", suffix),
