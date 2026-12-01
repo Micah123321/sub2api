@@ -201,6 +201,11 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
     return getPlusModelUsage(currentSession(request)!.idHash, request.query)
   })
 
+  app.get('/api/agent-admin/plus-usage-scheduler', { preHandler: requireAdmin }, async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store')
+    return upstream.plusUsageSchedulerStatus(currentSession(request)!.idHash)
+  })
+
   app.get('/api/agent-admin/plus-usage-panel', { preHandler: requireAdmin }, async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store')
     const force = (request.query as Record<string, unknown>).force === 'true'

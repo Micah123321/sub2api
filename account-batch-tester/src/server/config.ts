@@ -10,6 +10,8 @@ const envSchema = z.object({
   HOST: z.string().default('127.0.0.1'),
   PORT: z.coerce.number().int().min(1).max(65535).default(3180),
   SUB2API_BASE_URL: z.string().url().default('http://127.0.0.1:8080'),
+  XBOARD_REWARDS_TOKEN: z.string().max(512).refine(value => value === '' || (!/\s/.test(value) && /^[A-Za-z0-9._~+/-]{32,}={0,2}$/.test(value)), 'XBOARD_REWARDS_TOKEN must contain at least 32 token characters').default(''),
+  XBOARD_REWARDS_ADMIN_API_KEY: z.string().max(4096).refine(value => !/[\s\x00-\x1f\x7f]/.test(value), 'XBOARD_REWARDS_ADMIN_API_KEY must be a single header value').default(''),
   PLUGIN_SECRET: z.string().min(32).default(developmentSecret),
   TRUST_PROXY: z.string().default('false'),
   SQLITE_PATH: z.string().default(path.join(projectRoot, 'data', 'plugin.sqlite')),

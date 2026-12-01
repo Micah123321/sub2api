@@ -12,7 +12,7 @@
     "dev:web": "vite",
     "build": "npm run build:web && npm run build:server",
     "build:web": "vite build",
-    "build:server": "tsc -p tsconfig.server.build.json",
+    "build:server": "tsc -p tsconfig.server.build.json && node scripts/check-required-integrations.mjs",
     "start": "node dist/server/index.js",
     "typecheck": "vue-tsc -p tsconfig.web.json --noEmit && tsc -p tsconfig.server.json --noEmit",
     "test": "vitest run",

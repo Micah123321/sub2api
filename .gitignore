@@ -119,11 +119,15 @@ backend/.installed
 tests
 !deploy/tests/
 !deploy/tests/**
+!account-batch-tester/tests/
+!account-batch-tester/tests/**
 CLAUDE.md
 .claude
 scripts
 !backend/scripts/
 !backend/scripts/resolve-version.sh
+!account-batch-tester/scripts/
+!account-batch-tester/scripts/check-required-integrations.mjs
 .code-review-state
 #openspec/
 code-reviews/

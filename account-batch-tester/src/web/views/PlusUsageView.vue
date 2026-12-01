@@ -13,20 +13,20 @@
 
       <template v-if="panel">
         <section class="panel-grid" aria-label="号池用量概览">
-          <div class="stat-card"><span>5h 平均用量</span><strong :class="utilTone(panel.avg_used_5h_percent)">{{ panel.avg_used_5h_percent.toFixed(1) }}<small>%</small></strong><em>排除 7d 已用尽账号</em></div>
-          <div class="stat-card"><span>7d 整体利用率</span><strong :class="utilTone(panel.utilization_percent)">{{ panel.utilization_percent.toFixed(1) }}<small>%</small></strong><em>已用 {{ panel.used_units.toFixed(1) }} / {{ panel.capacity_units }} 单位</em></div>
+          <div class="stat-card"><span>5h 加权用量</span><strong :class="hasFiveHourData ? utilTone(panel.avg_used_5h_percent) : 'no-data'">{{ hasFiveHourData ? panel.avg_used_5h_percent.toFixed(1) : '暂无数据' }}<small v-if="hasFiveHourData">%</small></strong><em>按套餐容量加权 · 排除 7d 已用尽账号</em></div>
+          <div class="stat-card"><span>7d 整体利用率</span><strong :class="panel.accounts_with_7d_data ? utilTone(panel.utilization_percent) : 'no-data'">{{ panel.accounts_with_7d_data ? panel.utilization_percent.toFixed(1) : '暂无数据' }}<small v-if="panel.accounts_with_7d_data">%</small></strong><em>已用 {{ panel.used_units.toFixed(1) }} / {{ panel.capacity_units }} 单位</em></div>
           <div class="stat-card"><span>号池账号</span><strong>{{ panel.total_accounts }}<small>个</small></strong><em class="plan-breakdown">{{ planBreakdown }}</em><em>正常 {{ panel.status_counts.active }} · 限流 {{ panel.status_counts.rate_limited }} · 其他 {{ panel.status_counts.other }}</em></div>
-          <div class="stat-card"><span>7d 总容量</span><strong>{{ panel.accounts_with_7d_data }}<small>× 100%</small></strong><em>剩余 {{ panel.free_units.toFixed(1) }} 单位</em></div>
+          <div class="stat-card"><span>7d 总容量</span><strong>{{ panel.capacity_units.toFixed(0) }}<small>单位</small></strong><em>剩余 {{ panel.free_units.toFixed(1) }} 单位</em></div>
         </section>
 
         <div class="overview-grid">
           <section class="prediction-panel overview-card">
             <div class="section-subheading"><h2>剩余额度预测</h2><span class="forecast-state" :class="{ 'text-danger': forecastAtRisk }">{{ forecastState }}</span></div>
             <div class="forecast-value"><Gauge :size="24"/><strong :class="{ 'text-danger': forecastAtRisk }">{{ forecastValue }}</strong><span v-if="panel.prediction.hours_until_exhausted !== null">{{ panel.prediction.mode === 'partial_data' ? '已覆盖账号预计可用' : '按当前周期均速' }}</span></div>
-            <div class="capacity-bar" role="img" :aria-label="'7d 已用 ' + panel.utilization_percent.toFixed(1) + '%' "><div class="capacity-fill" :class="utilClass(panel.utilization_percent)" :style="{ width: Math.min(100, Math.max(0, panel.utilization_percent)) + '%' }"></div></div>
+            <div v-if="panel.accounts_with_7d_data" class="capacity-bar" role="img" :aria-label="'7d 已用 ' + panel.utilization_percent.toFixed(1) + '%' "><div class="capacity-fill" :class="utilClass(panel.utilization_percent)" :style="{ width: Math.min(100, Math.max(0, panel.utilization_percent)) + '%' }"></div></div>
             <p class="forecast-caption">估算余量 {{ (panel.prediction.estimated_free_units ?? panel.free_units).toFixed(1) }} 单位 · {{ panel.prediction.hours_until_reset === null ? '重置时间待同步' : '覆盖账号下一次重置在 ' + formatHours(panel.prediction.hours_until_reset) + '后' }}</p>
             <p class="forecast-caption">预测覆盖 {{ panel.prediction.accounted_accounts }} / {{ panel.total_accounts }} 个账号<span v-if="excludedAccounts > 0">，另 {{ excludedAccounts }} 个因数据不足或暂不参与调度而未计入</span></p>
-            <details class="usage-explainer"><summary>预测与统计口径</summary><div class="explanation-body"><p>逐账号用 7d 已用比例除以该账号本周期已过时长，得到周期平均消耗速度；将同一批账号的速度相加，再用这批账号的剩余额度除以总速度。0% 账号计入余量，不稀释已有消耗速度。</p><p>预测覆盖 {{ panel.prediction.accounted_accounts }} 个账号，容量 {{ panel.prediction.estimated_capacity_units ?? panel.prediction.accounted_accounts * 100 }} 单位；折算整周期平均需求 {{ panel.prediction.full_cycle_usage_percent?.toFixed(1) ?? '—' }}%。缺失用量、重置未知或过期、非零用量周期不足 1 小时的账号暂不参与估算，停用或暂停调度的账号也不计入。</p><p>预测按当前周期均速及当前余量推算，只比较覆盖账号下一次已知重置，未计入后续分批重置补充。负载变化、5h 限制和分组约束仍会影响实际可用性。</p><p>每个账号按自身额度的 100% 计为 100 单位，合计为相对容量，不表示不同套餐的实际额度相同。5h 平均用量排除 7d 已用尽账号。已知用量在对应窗口到期后归零，缺失用量保留未知；刷新和强制采样读取已保存的上游用量，不主动发送模型请求更新额度。</p></div></details>
+            <details class="usage-explainer"><summary>预测与统计口径</summary><div class="explanation-body"><p>逐账号用 7d 已用比例除以该账号本周期已过时长，得到周期平均消耗速度；余量和速度均按套餐容量加权，再用同一批账号的总余量除以总速度。0% 账号计入余量，不稀释已有消耗速度。</p><p>预测覆盖 {{ panel.prediction.accounted_accounts }} 个账号，容量 {{ panel.prediction.estimated_capacity_units ?? panel.prediction.accounted_accounts * 100 }} 单位；折算整周期平均需求 {{ panel.prediction.full_cycle_usage_percent?.toFixed(1) ?? '—' }}%。缺失用量、重置未知或过期、非零用量周期不足 1 小时的账号暂不参与估算，停用或暂停调度的账号也不计入。</p><p>预测按当前周期均速及当前余量推算，只比较覆盖账号下一次已知重置，未计入后续分批重置补充。负载变化、5h 限制和分组约束仍会影响实际可用性。</p><p>按保守容量折算：Plus 的 7d 容量为 100 单位，Team / Business 为 500 单位（$350 / $70）；5h 按 $15 / $70 加权，并排除 7d 已用尽账号。权重为估算参数，各账号自身用量百分比保持原值。已知用量在对应窗口到期后归零，缺失用量保留未知；刷新和强制采样读取已保存的上游用量，不主动发送模型请求更新额度。</p></div></details>
           </section>
           <section class="reset-panel overview-card">
             <div class="section-subheading"><h2>7d 重置分布</h2><span>{{ panel.total_accounts }} 个账号</span></div>
@@ -174,6 +174,10 @@ const forecastAtRisk = computed(() => {
   return prediction?.hours_until_exhausted != null && prediction.hours_until_reset !== null
     && prediction.hours_until_exhausted < prediction.hours_until_reset
 })
+const hasFiveHourData = computed(() => panel.value?.accounts.some(row =>
+  row.used_5h_percent !== null && (row.used_7d_percent === null || row.used_7d_percent < 100)
+) ?? false)
+
 const forecastState = computed(() => {
   switch (panel.value?.prediction.mode) {
     case 'cycle_exhaust': return '预计早于下一次重置用尽'
@@ -349,6 +353,7 @@ onUnmounted(() => {
 </script>
 
 <style scoped>
+.stat-card strong.no-data { font-size: 22px; color: var(--muted); }
 .plus-page { display: grid; gap: 24px; max-width: 1600px; margin: 0 auto; }
 .plus-page > .page-heading { margin-bottom: 0; align-items: center; gap: 20px; }
 .page-heading h1 { font-size: 28px; letter-spacing: -.03em; }

@@ -2,7 +2,7 @@
   <section class="dollar-panel">
     <div class="dollar-heading"><div><h2>5h / 7d 金额估算</h2><p>各账号当前周期 · 标准 USD</p></div><button class="button secondary" :disabled="loading" @click="load"><RefreshCw :size="16" :class="{ spin: loading }" />刷新金额</button></div>
     <p class="estimate-label">估算金额 · 非订阅现金额度</p>
-    <p class="hint default-capacity">Plus 未知容量按默认总额：5h {{ usd(DEFAULT_PLUS_5H_TOTAL_USD) }} · 7d {{ usd(DEFAULT_PLUS_7D_TOTAL_USD) }}；Team / Business 按各自日志估算，缺少依据时显示未知。</p>
+    <p class="hint default-capacity">Plus 未知容量按默认总额：5h {{ usd(DEFAULT_PLUS_5H_TOTAL_USD) }} · 7d {{ usd(DEFAULT_PLUS_7D_TOTAL_USD) }}；Team / Business 保守总额：5h {{ usd(DEFAULT_TEAM_5H_TOTAL_USD) }} · 7d {{ usd(DEFAULT_TEAM_7D_TOTAL_USD) }}，日志推算更低时取低值。</p>
     <div v-if="error" role="alert" class="alert error-alert">{{ error }}</div>
     <p v-if="loading" role="status">正在读取各账号周期日志…</p>
     <template v-if="data">
@@ -18,7 +18,7 @@
         <div><span>7d 已用金额</span><strong>{{ usd(data.used_usd) }}</strong><small>日志覆盖 {{ data.covered_accounts }} / {{ data.account_count }} 个账号</small></div>
         <div><span>7d 预计总额</span><strong>{{ usd(data.estimated_total_usd) }}</strong><small>包含默认容量估算</small></div>
         <div><span>7d 平均账号可用余额</span><strong>{{ usd((data.remaining_known_accounts ?? data.estimable_accounts) > 0 && data.estimated_remaining_usd !== null ? data.estimated_remaining_usd / (data.remaining_known_accounts ?? data.estimable_accounts) : null) }}</strong><small>包含默认容量估算</small></div>
-        <div><span>7d 按默认容量估算</span><strong>{{ data.defaulted_accounts ?? 0 }} 个账号</strong><small>金额未知 {{ data.unknown_accounts }} 个 · 仅 Plus 使用默认容量</small></div>
+        <div><span>7d 按默认容量估算</span><strong>{{ data.defaulted_accounts ?? 0 }} 个账号</strong><small>余额未知 {{ data.unknown_accounts }} 个 · 按各套餐容量估算</small></div>
       </div>
       <p class="hint">统计截至 {{ time(data.generated_at) }}（本地时间）</p>
       <details class="dollar-disclosure"><summary>5h 账号金额明细 · {{ data.account_count }} 个账号</summary>
@@ -35,6 +35,7 @@
     <details class="dollar-disclosure"><summary>估算公式与覆盖说明</summary>
       <p class="hint">日志完整且已用比例大于 0% 时，预计总额 = 当前窗口已用标准成本 ÷（已用% ÷ 100）。5h 窗口从绝对重置时间 − 5 小时起算，7d 从绝对重置时间 − 168 小时起算；两者均按日志时间精确筛选。</p>
       <p class="hint">Plus 容量暂时无法从日志推算时，使用每账号默认总额：5h {{ usd(DEFAULT_PLUS_5H_TOTAL_USD) }}、7d {{ usd(DEFAULT_PLUS_7D_TOTAL_USD) }}。剩余 = 总额 ×（1 − 已用% ÷ 100）；已用比例也缺失时，暂按 0% 已用、全额剩余估算，并单独标注。</p>
+      <p class="hint">Team / Business 的 7d 总额按样本约 $373 下调为 {{ usd(DEFAULT_TEAM_7D_TOTAL_USD) }}；5h {{ usd(DEFAULT_TEAM_5H_TOTAL_USD) }} 为暂定保守参数，并非截图反推值。日志推算容量与保守总额取较小值，剩余同时扣除已记录成本；用量比例缺失时余额保留未知。</p>
       <p class="hint">默认估算计入合计和平均余额，已用金额仍只显示实际日志成本，可能与按百分比估算的消耗不同。窗口到期后已知用量归零；当前 100% 用量保留 $0.00。5h 可用金额取 5h 和 7d 剩余额度中的较小值，包含默认估算。</p>
       <p class="hint">各账号重置时间不同，金额不是未来连续 5 小时或 7 天保证可用额度，也不判断调度状态。日志缺失、外部消费和用量采样滞后会影响结果；所有金额均为标准 USD 估算，非订阅现金额度。</p>
     </details>
@@ -46,7 +47,7 @@ import { onMounted, ref } from 'vue'
 import { RefreshCw } from 'lucide-vue-next'
 import { api } from '@/api'
 import type { PlusDollarUsage } from '@shared/types'
-import { DEFAULT_PLUS_5H_TOTAL_USD, DEFAULT_PLUS_7D_TOTAL_USD } from '@shared/plus-dollar-estimates'
+import { DEFAULT_PLUS_5H_TOTAL_USD, DEFAULT_PLUS_7D_TOTAL_USD, DEFAULT_TEAM_5H_TOTAL_USD, DEFAULT_TEAM_7D_TOTAL_USD } from '@shared/plus-dollar-estimates'
 import { usagePlanLabel } from '@shared/usage-plans'
 const data = ref<PlusDollarUsage | null>(null)
 const loading = ref(false)

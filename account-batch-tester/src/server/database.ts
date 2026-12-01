@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import type { Account, AccountFilters, AgentPortalAdminAuthStatus, JobCounts, JobDetail, JobDetailQuery, JobItemFilter, JobItemStatus, JobStatus, TestJob, TestJobItem, UpstreamUser } from '../shared/types.js'
+import type { Account, AccountFilters, AgentPortalAdminAuthStatus, JobCounts, JobDetail, JobDetailQuery, JobHistoryQuery, JobItemFilter, JobItemStatus, JobStatus, PaginatedResponse, TestJob, TestJobItem, UpstreamUser } from '../shared/types.js'
 import { config } from './config.js'
 import type { UsagePlan } from '../shared/usage-plans.js'
 import { decrypt, encrypt, hashToken, randomToken } from './crypto.js'
@@ -10,8 +10,8 @@ fs.mkdirSync(path.dirname(config.SQLITE_PATH), { recursive: true })
 export const db = new DatabaseSync(config.SQLITE_PATH)
 db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
 
-function transaction<T>(callback: () => T): T {
-  db.exec('BEGIN IMMEDIATE')
+function transaction<T>(callback: () => T, mode: 'IMMEDIATE' | 'DEFERRED' = 'IMMEDIATE'): T {
+  db.exec('BEGIN ' + mode)
   try {
     const result = callback()
     db.exec('COMMIT')
@@ -70,6 +70,7 @@ db.exec([
   '  PRIMARY KEY(agent_user_id, user_id)',
   ');',
   'CREATE INDEX IF NOT EXISTS idx_jobs_created_at ON test_jobs(created_at DESC);',
+  'CREATE INDEX IF NOT EXISTS idx_jobs_owner_created_id ON test_jobs(created_by, created_at DESC, id DESC);',
   'CREATE INDEX IF NOT EXISTS idx_items_job_status ON test_job_items(job_id, status);',
   'CREATE INDEX IF NOT EXISTS idx_free_auto_active_runs_last ON free_auto_active_runs(last_run_at);',
   'CREATE INDEX IF NOT EXISTS idx_plus_usage_snapshots_time ON plus_usage_snapshots(taken_at);',
@@ -367,8 +368,23 @@ export function createJob(input: { id: string; sessionHash: string; createdBy: n
 }
 
 export function listJobs(createdBy: number, limit = 50): TestJob[] {
-  const rows = db.prepare('SELECT * FROM test_jobs WHERE created_by = ? ORDER BY created_at DESC LIMIT ?').all(createdBy, limit) as unknown as JobRow[]
+  const rows = db.prepare('SELECT * FROM test_jobs WHERE created_by = ? ORDER BY created_at DESC, id DESC LIMIT ?').all(createdBy, limit) as unknown as JobRow[]
   return rows.map(mapJob)
+}
+export function listJobsPage(createdBy: number, query: JobHistoryQuery): PaginatedResponse<TestJob> {
+  const pageSize = Number.isSafeInteger(query.page_size) && query.page_size > 0 ? Math.min(500, query.page_size) : 50
+  const requested = Number.isSafeInteger(query.page) && query.page > 0 ? query.page : 1
+  // Count and read from the same snapshot without reserving a writer lock.
+  return transaction(() => {
+    const { total } = db.prepare('SELECT COUNT(*) AS total FROM test_jobs WHERE created_by = ?').get(createdBy) as { total: number }
+    const pages = Math.max(1, Math.ceil(total / pageSize))
+    const page = Math.min(requested, pages)
+    const rows = db.prepare(
+      'SELECT id, status, concurrency, total, success_count, failed_count, cancelled_count, cancel_requested, filter_snapshot_json, created_at, started_at, finished_at ' +
+      'FROM test_jobs WHERE created_by = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?'
+    ).all(createdBy, pageSize, (page - 1) * pageSize) as unknown as JobRow[]
+    return { items: rows.map(mapJob), total, page, page_size: pageSize, pages }
+  }, 'DEFERRED')
 }
 export function getJob(id: string, createdBy?: number): TestJob | null {
   const row = createdBy === undefined

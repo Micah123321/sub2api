@@ -2,7 +2,7 @@ import type { Account, PlusDollarRow, PlusDollarUsage, PlusFiveHourDollarRow } f
 import { codexFiveHourUsagePercent, codexSevenDayUsagePercent, usagePanelPlan } from './account-inspection.js'
 import { listUsageOauthAccounts } from './plus-usage-monitor.js'
 import { upstream, UpstreamError, type UsageCostWindow } from './upstream.js'
-import { DEFAULT_PLUS_5H_TOTAL_USD, DEFAULT_PLUS_7D_TOTAL_USD } from '../shared/plus-dollar-estimates.js'
+import { DEFAULT_PLUS_5H_TOTAL_USD, DEFAULT_PLUS_7D_TOTAL_USD, DEFAULT_TEAM_5H_TOTAL_USD, DEFAULT_TEAM_7D_TOTAL_USD } from '../shared/plus-dollar-estimates.js'
 
 const CYCLE_MS = 168 * 3600000
 const FIVE_HOUR_MS = 5 * 3600000
@@ -177,6 +177,28 @@ function applyDefaultEstimates(row: PlusDollarRow): void {
   }
 }
 
+function applyTeamEstimates(row: PlusDollarRow): void {
+  const apply = (window: '5h' | '7d') => {
+    const target = window === '5h' ? row.five_hour : row
+    const percent = window === '5h' ? row.five_hour.used_percent : row.used_7d_percent
+    const budget = window === '5h' ? DEFAULT_TEAM_5H_TOTAL_USD : DEFAULT_TEAM_7D_TOTAL_USD
+    const inferred = target.estimated_total_usd
+    const total = inferred === null ? budget : Math.min(inferred, budget)
+    target.estimated_total_usd = total
+    target.estimate_source = inferred === null ? 'default' : 'logs'
+    // Unknown usage is not a full balance; logged spend can only reduce the budget.
+    const remaining = percent === null ? null : Math.max(0, Math.min(total * (1 - percent / 100), total - (target.used_usd ?? 0)))
+    target.estimated_remaining_usd = remaining
+    if (window === '5h') row.five_hour.window_remaining_usd = remaining
+    if (inferred === null || inferred > budget) {
+      target.reason = (target.reason ? target.reason + '；' : '') + '按 Team / Business 保守 ' + window + ' 总容量 $' + budget.toFixed(2) + (inferred === null ? ' 估算' : ' 封顶')
+    }
+    if (percent === null) target.reason = (target.reason ? target.reason + '；' : '') + '已用比例未知，剩余额度暂不计入'
+  }
+  apply('7d')
+  apply('5h')
+}
+
 function applyWeeklyLimit(row: PlusDollarRow): void {
   const five = row.five_hour
   // Default weekly estimates are also a budget limit; expired usage was reset before fallback.
@@ -237,6 +259,7 @@ async function collectDollarUsage(sessionHash: string): Promise<PlusDollarUsage>
       if (five !== undefined) estimateFiveHourDollars(row.five_hour, five)
     }
     if ((row.plan_type ?? 'plus') === 'plus') applyDefaultEstimates(row)
+    else applyTeamEstimates(row)
     applyWeeklyLimit(row)
   }
   const covered = accounts.filter(row => row.used_usd !== null)

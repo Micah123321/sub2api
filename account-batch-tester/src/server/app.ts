@@ -12,9 +12,10 @@ import { registerApiRoutes } from './routes.js'
 import { registerPublicPricingRoutes } from './public-pricing.js'
 import { registerPublicTransparencyRoutes } from './public-transparency.js'
 import { UpstreamError } from './upstream.js'
+import { registerXboardRewardsRoutes } from './xboard-rewards.js'
 
 export async function buildApp(): Promise<FastifyInstance> {
-  const app = fastify({ logger: true, trustProxy: config.trustProxy })
+  const app = fastify({ routerOptions: { maxParamLength: 200 }, logger: { redact: ['req.headers.authorization', 'req.headers["x-api-key"]'] }, trustProxy: config.trustProxy })
   await app.register(cookie)
   await app.register(rateLimit, { max: 120, timeWindow: '1 minute' })
   // The main console embeds this sidecar from a separate, explicitly trusted origin.
@@ -46,6 +47,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await registerAuthRoutes(app)
   await registerApiRoutes(app)
   await registerAgentRoutes(app)
+  await registerXboardRewardsRoutes(app)
   app.get('/api/health', async () => ({ ok: true, upstream: config.upstreamApiBase }))
   if (fs.existsSync(config.webRoot)) {
     await app.register(staticPlugin, { root: config.webRoot })

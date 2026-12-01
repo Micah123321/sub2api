@@ -127,6 +127,61 @@ function normalizeNetworkError(error: unknown, external?: AbortSignal): Upstream
   return new UpstreamError(error instanceof Error ? error.message : '无法连接上游服务', 502, 'NETWORK_ERROR', true)
 }
 
+async function isMissingExternalReward(response: Response): Promise<boolean> {
+  const reader = response.body?.getReader()
+  if (!reader) return false
+  try {
+    if (!/^application\/json(?:;|$)/i.test(response.headers.get('content-type') ?? '')) return false
+    const chunks: Uint8Array[] = []
+    let size = 0
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > 4096) return false
+      chunks.push(value)
+    }
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { code?: unknown; reason?: unknown } | null
+    return body?.code === 404 && body.reason === 'REDEEM_CODE_NOT_FOUND'
+  } catch { return false } finally { await reader.cancel().catch(() => undefined); reader.releaseLock() }
+}
+
+// This integration never consults browser or agent-portal sessions.
+export async function xboardRewardsRequest<T>(externalRef: string, amountUSD?: string, action?: 'expire'): Promise<T> {
+  if (!config.XBOARD_REWARDS_ADMIN_API_KEY) throw new UpstreamError('Xboard rewards upstream credentials are not configured', 503, 'XBOARD_REWARDS_UNAVAILABLE')
+  const timeout = withTimeout(config.UPSTREAM_TIMEOUT_MS)
+  try {
+    const issuing = amountUSD !== undefined
+    const route = '/admin/redeem-codes/external-rewards' + (issuing ? '' : '/' + encodeURIComponent(externalRef)) + (action === 'expire' ? '/expire' : '')
+    const response = await fetch(config.upstreamApiBase + route, {
+      method: issuing || action === 'expire' ? 'POST' : 'GET',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'x-api-key': config.XBOARD_REWARDS_ADMIN_API_KEY, 'Idempotency-Key': externalRef },
+      body: issuing ? JSON.stringify({ external_ref: externalRef, amount_usd: amountUSD }) : undefined,
+      signal: timeout.signal, redirect: 'error'
+    })
+    // Never propagate upstream error text: it may contain a credential or issued code.
+    if (!response.ok) {
+      if (response.status === 404) {
+        const absent = await isMissingExternalReward(response)
+        if (absent && !issuing && action === undefined) {
+          throw new UpstreamError('External reward does not exist', 404, 'EXTERNAL_REWARD_NOT_FOUND')
+        }
+        throw new UpstreamError('Upstream reward endpoint is unavailable', 502, 'XBOARD_REWARDS_UPSTREAM_ERROR')
+      }
+      const status = [400, 409, 429, 503].includes(response.status) ? response.status : 502
+      await response.body?.cancel()
+      throw new UpstreamError('Upstream reward request failed', status, status === 409 ? 'EXTERNAL_REWARD_CONFLICT' : 'XBOARD_REWARDS_UPSTREAM_ERROR')
+    }
+    const body = await response.json() as ApiEnvelope<T>
+    if (!body || body.code !== 0 || !body.data) throw new UpstreamError('Invalid upstream reward response', 502, 'XBOARD_REWARDS_INVALID_RESPONSE')
+    return body.data
+  } catch (error) {
+    if (error instanceof UpstreamError) throw error
+    if (timeout.signal.aborted) throw new UpstreamError('Upstream reward request timed out', 504, 'XBOARD_REWARDS_TIMEOUT', true)
+    throw new UpstreamError('Upstream reward service is unavailable', 502, 'XBOARD_REWARDS_UPSTREAM_ERROR', true)
+  } finally { timeout.cleanup() }
+}
+
 export async function upstreamRequest<T>(route: string, options: RequestOptions = {}): Promise<T> {
   const timeout = withTimeout(options.timeoutMs ?? config.UPSTREAM_TIMEOUT_MS, options.signal)
   try {
@@ -166,6 +221,11 @@ async function testAccount(sessionHash: string, accountId: number, signal?: Abor
 }
 
 export const upstream = {
+  plusUsageSchedulerStatus: async (sessionHash: string): Promise<{ enabled: boolean | null }> => {
+    const settings = await upstreamRequest<Record<string, unknown>>('/admin/settings', { authSessionHash: sessionHash })
+    const enabled = settings.openai_plus_usage_scheduler_enabled
+    return { enabled: typeof enabled === 'boolean' ? enabled : null }
+  },
   mailDeliverySettings: async (sessionHash: string) => {
     const settings = await upstreamRequest<Record<string, unknown>>('/admin/settings', { authSessionHash: sessionHash })
     return { configured: typeof settings.smtp_host === 'string' && settings.smtp_host.trim().length > 0, useTls: settings.smtp_use_tls === true }

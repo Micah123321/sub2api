@@ -62,6 +62,29 @@ jobs:
         run: pnpm install --frozen-lockfile
       - name: Frontend typecheck and critical vitest
         run: make test-frontend
+      - name: Performance view regression tests
+        working-directory: frontend
+        run: pnpm exec vitest run src/views/admin/__tests__/UsageView.spec.ts src/views/admin/__tests__/UsersView.spec.ts src/views/user/__tests__/BatchImageGuideView.spec.ts src/views/user/__tests__/UsageView.spec.ts
+
+  panel:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: account-batch-tester/package-lock.json
+      - name: Install panel dependencies
+        working-directory: account-batch-tester
+        run: npm ci
+      - name: Isolated panel regression and compiled contracts
+        working-directory: account-batch-tester
+        run: |
+          npm run typecheck
+          npm test
+          npm run build
+          node tests/check-xboard-rewards-bundle.mjs
 
   golangci-lint:
     runs-on: ubuntu-latest

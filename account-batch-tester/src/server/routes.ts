@@ -7,7 +7,7 @@ import { codexPlan } from './account-inspection.js'
 import { accountListCache } from './account-list-cache.js'
 import { currentSession, requireAdmin } from './auth.js'
 import { config } from './config.js'
-import { audit, createJob, getJob, getJobDetail, listJobs, requestCancel, resetFailedItems, resumeJobWithSession } from './database.js'
+import { audit, createJob, getJob, getJobDetail, listJobs, listJobsPage, requestCancel, resetFailedItems, resumeJobWithSession } from './database.js'
 import { publishJob, subscribeJob } from './events.js'
 import { abortJob, enqueueJob, isJobRunning } from './job-runner.js'
 import { upstream, UpstreamError } from './upstream.js'
@@ -247,7 +247,12 @@ export async function registerApiRoutes(app: FastifyInstance): Promise<void> {
     return reply.code(201).send(job)
   })
 
-  app.get('/api/test-jobs', { preHandler: requireAdmin }, async (request) => listJobs(currentSession(request)!.user.id))
+  app.get('/api/test-jobs', { preHandler: requireAdmin }, async (request) => {
+    const owner = currentSession(request)!.user.id
+    const query = request.query as Record<string, unknown>
+    if (query.page === undefined && query.page_size === undefined) return listJobs(owner)
+    return listJobsPage(owner, { page: Number(query.page), page_size: Number(query.page_size) })
+  })
   app.get('/api/test-jobs/:id', { preHandler: requireAdmin }, async (request, reply) => {
     const query = request.query as Record<string, unknown>
     const paginated = ['page', 'page_size', 'filter'].some(key => query[key] !== undefined)

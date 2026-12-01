@@ -22,7 +22,7 @@ beforeEach(() => {
 afterEach(() => { clearPlusDollarUsageCache(); vi.restoreAllMocks() })
 
 describe('batched window dollar aggregation', () => {
-  it('keeps Plus defaults without inventing Team or Business balances', async () => {
+  it('uses explicit conservative defaults while preserving unknown actual costs', async () => {
     const items = (['plus', 'team', 'business'] as const).map((plan, index) => ({
       ...account(index + 1), credentials: { plan_type: plan }
     }))
@@ -32,17 +32,17 @@ describe('batched window dollar aggregation', () => {
     expect(result.accounts.map(row => row.plan_type)).toEqual(['plus', 'team', 'business'])
     expect(result.accounts[0]).toMatchObject({ estimated_total_usd: 70, estimated_remaining_usd: 35, estimate_source: 'default', five_hour: { estimated_total_usd: 15, estimated_remaining_usd: 7.5 } })
     for (const row of result.accounts.slice(1)) {
-      expect(row).toMatchObject({ used_usd: null, estimated_total_usd: null, estimated_remaining_usd: null, estimate_source: 'logs', five_hour: { used_usd: null, estimated_total_usd: null, estimated_remaining_usd: null } })
+      expect(row).toMatchObject({ used_usd: null, estimated_total_usd: 350, estimated_remaining_usd: 175, estimate_source: 'default', five_hour: { used_usd: null, estimated_total_usd: 70, estimated_remaining_usd: 35 } })
     }
-    expect(result).toMatchObject({ defaulted_accounts: 1, unknown_accounts: 2, used_usd: null })
+    expect(result).toMatchObject({ defaulted_accounts: 3, unknown_accounts: 0, used_usd: null })
   })
 
-  it.each(['team', 'business'])('preserves actual %s costs without imposing a fixed budget', async plan => {
+  it.each(['team', 'business'])('preserves actual %s costs beyond conservative estimate caps', async plan => {
     const items = [{ ...account(1), credentials: { plan_type: plan } }]
     vi.spyOn(upstream, 'listAccounts').mockResolvedValue({ items, total: 1, page: 1, page_size: 100, pages: 1 })
     aggregate().mockResolvedValue({ costs: [{ key: '1:7d', total_cost: 400 }, { key: '1:5h', total_cost: 100 }] })
     const result = await getPlusDollarUsage('actual-' + plan)
-    expect(result.accounts[0]).toMatchObject({ plan_type: plan, used_usd: 400, estimated_total_usd: 800, estimated_remaining_usd: 400, estimate_source: 'logs', five_hour: { used_usd: 100, estimated_total_usd: 200, estimated_remaining_usd: 100, estimate_source: 'logs' } })
+    expect(result.accounts[0]).toMatchObject({ plan_type: plan, used_usd: 400, estimated_total_usd: 350, estimated_remaining_usd: 0, estimate_source: 'logs', five_hour: { used_usd: 100, estimated_total_usd: 70, estimated_remaining_usd: 0, estimate_source: 'logs' } })
   })
 
   it('splits at 200 windows using one now and one account listing', async () => {
@@ -59,7 +59,7 @@ describe('batched window dollar aggregation', () => {
     const read = aggregate()
     read.mockResolvedValueOnce({ costs: Array.from({ length: 100 }, (_, i) => [{ key: (i + 1) + ':7d', total_cost: 10 }, { key: (i + 1) + ':5h', total_cost: 10 }]).flat() }).mockRejectedValueOnce(new Error('failure'))
     const result = await getPlusDollarUsage('fixture')
-    expect(result).toMatchObject({ covered_accounts: 0, used_usd: null, unknown_accounts: 101, defaulted_accounts: 0 })
+    expect(result).toMatchObject({ covered_accounts: 0, used_usd: null, unknown_accounts: 0, defaulted_accounts: 101 })
     expect(result.five_hour.used_usd).toBeNull()
   })
   it.each([404, 405, 501])('keeps missing endpoint status %s unknown without reading logs', async status => {

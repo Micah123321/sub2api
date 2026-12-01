@@ -345,6 +345,8 @@ export type PluginRole = 'admin' | 'agent'
 export type JobStatus = 'queued' | 'running' | 'auth_required' | 'completed' | 'partial_failed' | 'failed' | 'cancelling' | 'cancelled'
 export type JobItemStatus = 'pending' | 'running' | 'success' | 'account_invalid' | 'rate_limit_active' | 'business_failed' | 'http_failed' | 'timeout' | 'interrupted' | 'cancelled'
 
+export interface JobHistoryQuery { page: number; page_size: number }
+
 export interface TestJob {
   id: string
   status: JobStatus

@@ -1,5 +1,6 @@
 import type { PlusDollarUsage, Account, AccountFilters, AgentBindingView, AgentDashboard, AgentManagedUser, AgentPortalAdminAuthStatus, BalanceHistoryResponse, BulkAccountUpdatePayload, BulkAccountUpdateResult, FreeAutoActiveStatus, JobDetail, JobDetailQuery, LoginChallenge, ModelStatsResponse, PaginatedResponse, PlusModelUsage, PlusRateLimitRefreshStatus, PlusUsagePanel, PublicLoginSettings, RandomProxyBindResult, SessionInfo, TestJob } from '../shared/types.js'
 import type { PlusUsageAlertStatus, PlusUsageTestEmailResult } from '../shared/plus-usage-alerts.js'
+import type { JobHistoryQuery } from '../shared/types.js'
 import type { TrialScan, TrialScanSettings, TrialSelection, TrialTokenExport } from '../shared/free-trial.js'
 import type { OperatingPricingResponse, RechargeConversion } from '../shared/operating-pricing.js'
 
@@ -41,6 +42,7 @@ export const api = {
   exportTrialTokens: (id: string) => request<TrialTokenExport>('/api/trial-scans/' + encodeURIComponent(id) + '/export-tokens', { method: 'POST', body: JSON.stringify({}) }),
   createJob: (body: { accounts?: Account[]; select_all: boolean; filters?: AccountFilters; concurrency: number }) => request<TestJob>('/api/test-jobs', { method: 'POST', body: JSON.stringify(body) }),
   jobs: () => request<TestJob[]>('/api/test-jobs'),
+  jobsPage: (params: JobHistoryQuery, signal?: AbortSignal) => request<PaginatedResponse<TestJob>>('/api/test-jobs?' + query(params), { signal }),
   job: (id: string, params?: JobDetailQuery, signal?: AbortSignal) => request<JobDetail>('/api/test-jobs/' + encodeURIComponent(id) + (params ? '?' + query(params) : ''), { signal }),
   cancelJob: (id: string) => request<{ ok: boolean }>('/api/test-jobs/' + encodeURIComponent(id) + '/cancel', { method: 'POST' }),
   resumeJob: (id: string) => request<{ ok: boolean }>('/api/test-jobs/' + encodeURIComponent(id) + '/resume', { method: 'POST' }),
