@@ -64,7 +64,9 @@ jobs:
         run: make test-frontend
       - name: Performance view regression tests
         working-directory: frontend
-        run: pnpm exec vitest run src/views/admin/__tests__/UsageView.spec.ts src/views/admin/__tests__/UsersView.spec.ts src/views/user/__tests__/BatchImageGuideView.spec.ts src/views/user/__tests__/UsageView.spec.ts
+        run: |
+          pnpm run check:i18n
+          pnpm exec vitest run src/views/admin/__tests__/UsageView.spec.ts src/views/admin/__tests__/UsersView.spec.ts src/views/user/__tests__/BatchImageGuideView.spec.ts src/views/user/__tests__/UsageView.spec.ts
 
   panel:
     runs-on: ubuntu-latest
