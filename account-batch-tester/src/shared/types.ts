@@ -252,6 +252,13 @@ export interface PlusUsageSchedulingHint {
   expiry_source?: 'subscription' | 'name_estimate'
 }
 
+export interface PlusUsageRefreshResult {
+  account_id: number
+  ok: boolean
+  usage_snapshot_persisted: boolean
+  rate_limit_cleared: boolean
+}
+
 export interface PlusUsageAccountRow {
   plan_type?: UsagePlan
   account_id: number

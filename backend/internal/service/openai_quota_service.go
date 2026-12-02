@@ -46,14 +46,17 @@ type OpenAIRateLimitWindow struct {
 	LimitWindowSeconds int64   `json:"limit_window_seconds"`
 	ResetAfterSeconds  int64   `json:"reset_after_seconds"`
 	ResetAt            int64   `json:"reset_at"`
+	usedPercentPresent bool
 }
 
 // OpenAIRateLimit is a rate-limit envelope (primary + optional secondary window).
 type OpenAIRateLimit struct {
-	Allowed         bool                   `json:"allowed"`
-	LimitReached    bool                   `json:"limit_reached"`
-	PrimaryWindow   *OpenAIRateLimitWindow `json:"primary_window,omitempty"`
-	SecondaryWindow *OpenAIRateLimitWindow `json:"secondary_window,omitempty"`
+	Allowed             bool                   `json:"allowed"`
+	LimitReached        bool                   `json:"limit_reached"`
+	PrimaryWindow       *OpenAIRateLimitWindow `json:"primary_window,omitempty"`
+	SecondaryWindow     *OpenAIRateLimitWindow `json:"secondary_window,omitempty"`
+	allowedPresent      bool
+	limitReachedPresent bool
 }
 
 // OpenAIAdditionalRateLimit describes a per-feature rate limit (e.g. Codex Spark).

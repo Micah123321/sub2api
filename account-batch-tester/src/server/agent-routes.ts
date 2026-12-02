@@ -5,13 +5,15 @@ import { currentSession, requireAdmin, requireSession } from './auth.js'
 import { AGENT_PORTAL_ADMIN_SESSION_HASH, AgentBindingRuleError, audit, bindUserToAgent, clearAgentPortalAdminAuth, createLoginChallenge, deleteLoginChallenge, enrichUsersWithAgentState, findAdminSessionHashes, getAgentPortalAdminAuthStatus, getBindingAgent, getLoginChallenge, isAgentUser, listBoundUserIds, revokeSession, setAgentEnabled, unbindUserFromAgent, updateSessionUser, upsertAgentPortalAdminAuth, type SessionRecord } from './database.js'
 import { getFreeAutoActiveState, runFreeAutoActiveOnce } from './free-auto-active.js'
 import { getPlusRateLimitRefreshState, runPlusRateLimitRefreshOnce } from './plus-rate-limit-refresh.js'
-import { getPlusUsagePanel } from './plus-usage-monitor.js'
+import { getPlusUsagePanel, refreshUsagePanelAccount } from './plus-usage-monitor.js'
 import { getPlusModelUsage } from './plus-model-usage.js'
 import { getPlusDollarUsage } from './plus-dollar-usage.js'
 import { getPlusExpiryState, runPlusExpiryOnce } from './plus-expiry.js'
 import { getPlusUsageAlertStatus, sendPlusUsageTestEmail } from './plus-usage-alerts.js'
 import { upstream, UpstreamError } from './upstream.js'
 
+const refreshParamsSchema = z.object({ id: z.string().regex(/^[1-9][0-9]*$/).transform(Number).refine(Number.isSafeInteger) }).strict()
+const emptyRefreshBody = z.object({}).strict().optional()
 const userIdParamsSchema = z.object({ userId: z.coerce.number().int().positive() })
 const agentIdParamsSchema = z.object({ agentId: z.coerce.number().int().positive() })
 const bindingParamsSchema = z.object({ agentId: z.coerce.number().int().positive(), userId: z.coerce.number().int().positive() })
@@ -209,7 +211,25 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
   app.get('/api/agent-admin/plus-usage-panel', { preHandler: requireAdmin }, async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store')
     const force = (request.query as Record<string, unknown>).force === 'true'
-    return getPlusUsagePanel({ force })
+    return getPlusUsagePanel({ force, sessionHash: currentSession(request)!.idHash })
+  })
+
+  app.post('/api/agent-admin/plus-usage/accounts/:id/refresh', {
+    onRequest: async (_request, reply) => { reply.header('Cache-Control', 'private, no-store') },
+    preHandler: requireAdmin
+  }, async request => {
+    const { id } = refreshParamsSchema.parse(request.params)
+    emptyRefreshBody.parse(request.body)
+    const session = currentSession(request)!
+    try {
+      const result = await refreshUsagePanelAccount(session.idHash, id)
+      audit(session.user.id, 'plus.usage.quota_refresh', String(id), result)
+      return result
+    } catch (error) {
+      // Upstream error text may contain account details; audit only the status.
+      audit(session.user.id, 'plus.usage.quota_refresh', String(id), { ok: false, status: error instanceof UpstreamError ? error.status : 500 })
+      throw error
+    }
   })
 
   app.get('/api/agent-admin/plus-usage-alerts', { preHandler: requireAdmin }, async (_request, reply) => {

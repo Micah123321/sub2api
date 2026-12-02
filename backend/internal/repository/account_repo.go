@@ -2852,6 +2852,55 @@ func (r *accountRepository) AutoPauseExpiredAccounts(ctx context.Context, now ti
 	return int64(len(accountIDs)), nil
 }
 
+// PersistOpenAIQuotaRefreshIfUnchanged binds the display snapshot, optional
+// global cooldown clear and durable scheduler invalidation in one statement.
+// Even a snapshot-only write must match the observed row and 429 generation.
+func (r *accountRepository) PersistOpenAIQuotaRefreshIfUnchanged(ctx context.Context, observed *service.Account, updates map[string]any, clearRateLimit bool) (bool, error) {
+	if r == nil || r.sql == nil {
+		return false, errors.New("account repository SQL executor is not configured")
+	}
+	if observed == nil || observed.UpdatedAt.IsZero() || len(updates) == 0 {
+		return false, nil
+	}
+	if clearRateLimit && (observed.IsShadow() || observed.RateLimitedAt == nil || observed.RateLimitResetAt == nil) {
+		return false, nil
+	}
+	payload, err := json.Marshal(updates)
+	if err != nil {
+		return false, err
+	}
+	result, err := r.sql.ExecContext(ctx, `
+		WITH updated AS (
+			UPDATE accounts AS a
+			SET extra = COALESCE(a.extra, '{}'::jsonb) || $1::jsonb,
+				rate_limited_at = CASE WHEN $2 THEN NULL ELSE a.rate_limited_at END,
+				rate_limit_reset_at = CASE WHEN $2 THEN NULL ELSE a.rate_limit_reset_at END,
+				updated_at = GREATEST(clock_timestamp(), a.updated_at + INTERVAL '1 microsecond')
+			WHERE a.id = $3 AND a.deleted_at IS NULL
+				AND a.platform = $4 AND a.type = $5
+				AND a.updated_at = $6
+				AND a.rate_limited_at IS NOT DISTINCT FROM $7::timestamptz
+				AND a.rate_limit_reset_at IS NOT DISTINCT FROM $8::timestamptz
+				AND (NOT $2 OR (a.parent_account_id IS NULL AND a.rate_limit_reset_at > clock_timestamp()))
+			RETURNING a.id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $9, updated.id, NULL, NULL FROM updated
+	`, string(payload), clearRateLimit, observed.ID, service.PlatformOpenAI, service.AccountTypeOAuth,
+		observed.UpdatedAt, observed.RateLimitedAt, observed.RateLimitResetAt, service.SchedulerOutboxEventAccountChanged)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	// A miss may mean another instance wrote a new block: publish only a fresh
+	// repository read, never an in-memory copy of the stale observation.
+	r.syncSchedulerAccountSnapshotDetached(ctx, observed.ID)
+	return affected > 0, nil
+}
+
 func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {
 	updates = stripCodexFingerprintSeedFromExtraUpdate(updates)
 	if len(updates) == 0 {

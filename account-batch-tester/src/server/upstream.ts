@@ -239,6 +239,9 @@ export const upstream = {
   logout: (refreshToken: string | null) => refreshToken ? upstreamRequest<void>('/auth/logout', { method: 'POST', body: { refresh_token: refreshToken }, retryAuth: false }).catch(() => undefined) : Promise.resolve(),
   listAccounts: (sessionHash: string, params: URLSearchParams) => upstreamRequest<PaginatedResponse<Account>>('/admin/accounts?' + params.toString(), { authSessionHash: sessionHash }),
   getAccount: (sessionHash: string, accountId: number, signal?: AbortSignal) => upstreamRequest<Account>('/admin/accounts/' + accountId, { authSessionHash: sessionHash, signal }),
+  refreshAccountQuota: (sessionHash: string, accountId: number) => upstreamRequest<{
+    usage_snapshot_persisted: boolean; rate_limit_cleared: boolean; cache_persisted: boolean; credits_cache_persisted: boolean; warning_code?: string
+  }>('/admin/openai/accounts/' + accountId + '/quota/refresh', { method: 'POST', authSessionHash: sessionHash, retryAuth: false }),
   exportAccountData: (sessionHash: string, ids: number[], signal?: AbortSignal) => upstreamRequest<{ accounts: Array<{ name: string; platform: string; type: string; credentials?: Record<string, unknown> }> }>('/admin/accounts/data?include_proxies=false&ids=' + ids.join(','), { authSessionHash: sessionHash, timeoutMs: 60000, signal }),
   getProxy: (sessionHash: string, proxyId: number, signal?: AbortSignal) => upstreamRequest<{ protocol: string; host: string; port: number; username?: string; password?: string; status: string }>('/admin/proxies/' + proxyId, { authSessionHash: sessionHash, signal }),
   listActiveProxies: (sessionHash: string) => upstreamRequest<ProxyInfo[]>('/admin/proxies/all', { authSessionHash: sessionHash }),

@@ -1,4 +1,4 @@
-import type { PlusDollarUsage, Account, AccountFilters, AgentBindingView, AgentDashboard, AgentManagedUser, AgentPortalAdminAuthStatus, BalanceHistoryResponse, BulkAccountUpdatePayload, BulkAccountUpdateResult, FreeAutoActiveStatus, JobDetail, JobDetailQuery, LoginChallenge, ModelStatsResponse, PaginatedResponse, PlusModelUsage, PlusRateLimitRefreshStatus, PlusUsagePanel, PublicLoginSettings, RandomProxyBindResult, SessionInfo, TestJob } from '../shared/types.js'
+import type { PlusDollarUsage, Account, AccountFilters, AgentBindingView, AgentDashboard, AgentManagedUser, AgentPortalAdminAuthStatus, BalanceHistoryResponse, BulkAccountUpdatePayload, BulkAccountUpdateResult, FreeAutoActiveStatus, JobDetail, JobDetailQuery, LoginChallenge, ModelStatsResponse, PaginatedResponse, PlusModelUsage, PlusRateLimitRefreshStatus, PlusUsagePanel, PlusUsageRefreshResult, PublicLoginSettings, RandomProxyBindResult, SessionInfo, TestJob } from '../shared/types.js'
 import type { PlusUsageAlertStatus, PlusUsageTestEmailResult } from '../shared/plus-usage-alerts.js'
 import type { JobHistoryQuery } from '../shared/types.js'
 import type { TrialScan, TrialScanSettings, TrialSelection, TrialTokenExport } from '../shared/free-trial.js'
@@ -66,7 +66,8 @@ export const api = {
   plusUsageAlerts: () => request<PlusUsageAlertStatus>('/api/agent-admin/plus-usage-alerts'),
   sendPlusUsageTestEmail: () => request<PlusUsageTestEmailResult>('/api/agent-admin/plus-usage-alerts/test', { method: 'POST', body: JSON.stringify({}) }),
   plusUsageSchedulerStatus: () => request<{ enabled: boolean | null }>('/api/agent-admin/plus-usage-scheduler'),
-  plusUsagePanel: (force = false) => request<PlusUsagePanel>('/api/agent-admin/plus-usage-panel' + (force ? '?force=true' : '')),
+  plusUsagePanel: (force = false) => request<PlusUsagePanel>('/api/agent-admin/plus-usage-panel' + (force ? '?force=true' : ''), { cache: 'no-store' }),
+  refreshPlusUsageAccount: (id: number) => request<PlusUsageRefreshResult>('/api/agent-admin/plus-usage/accounts/' + id + '/refresh', { method: 'POST' }),
   plusModelUsage: (params: { start_date?: string; end_date?: string; timezone?: string }) => request<PlusModelUsage>('/api/agent-admin/plus-model-usage?' + query(params)),
   plusRateLimitRefresh: () => request<PlusRateLimitRefreshStatus>('/api/agent-admin/plus-rate-limit-refresh'),
   runPlusRateLimitRefresh: () => request<PlusRateLimitRefreshStatus & { ok: true }>('/api/agent-admin/plus-rate-limit-refresh/run', { method: 'POST', body: JSON.stringify({}) }),

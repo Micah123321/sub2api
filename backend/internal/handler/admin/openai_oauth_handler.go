@@ -57,11 +57,7 @@ type openAIQuotaResetResponse struct {
 // query. The usage payload is embedded so the shape stays identical to the plain
 // query; cache_persisted reports whether the snapshot write succeeded, because a
 // failed display-cache write must never discard a successful upstream read.
-type openAIQuotaRefreshResponse struct {
-	service.OpenAIQuotaUsage
-	CachePersisted        bool `json:"cache_persisted"`
-	CreditsCachePersisted bool `json:"credits_cache_persisted"`
-}
+type openAIQuotaRefreshResponse = service.OpenAIQuotaRefreshResult
 
 // openAIQuotaResetPostProcessContext detaches the post-reset bookkeeping from the
 // client connection. The credit is already spent at that point, so account-state
@@ -496,8 +492,8 @@ func (h *OpenAIOAuthHandler) QueryQuota(c *gin.Context) {
 	response.Success(c, usage)
 }
 
-// RefreshQuota queries the rate-limit / quota usage AND persists the reset-credit
-// snapshot so the card can be rehydrated without an upstream round-trip.
+// RefreshQuota reads upstream usage and synchronizes quota windows and display
+// caches, conditionally recovering only the observed global quota cooldown.
 // POST /api/v1/admin/openai/accounts/:id/quota/refresh
 //
 // It is a POST (not a GET with a side-effect flag) because it writes account
@@ -514,6 +510,23 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 		return
 	}
 
+	// Keep the atomic refresh capability separate from the reset workflow interface.
+	if refresher, ok := h.quotaService.(interface {
+		RefreshQuota(context.Context, int64) (*service.OpenAIQuotaRefreshResult, error)
+	}); ok {
+		result, refreshErr := refresher.RefreshQuota(c.Request.Context(), accountID)
+		if refreshErr != nil {
+			response.ErrorFrom(c, refreshErr)
+			return
+		}
+		if result == nil {
+			response.Error(c, http.StatusInternalServerError, "openai quota refresh returned an empty result")
+			return
+		}
+		response.Success(c, result)
+		return
+	}
+
 	usage, err := h.quotaService.QueryUsage(c.Request.Context(), accountID)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -523,9 +536,10 @@ func (h *OpenAIOAuthHandler) RefreshQuota(c *gin.Context) {
 		response.Error(c, http.StatusInternalServerError, "openai quota query returned an empty result")
 		return
 	}
-	service.NotifyOpenAIAutoResetCredit(accountID)
-
-	refreshResponse := openAIQuotaRefreshResponse{OpenAIQuotaUsage: *usage}
+	refreshResponse := openAIQuotaRefreshResponse{
+		OpenAIQuotaUsage: *usage,
+		WarningCode:      "OPENAI_QUOTA_REFRESH_PERSIST_UNSUPPORTED",
+	}
 	if err := h.quotaService.CacheCreditsSnapshot(c.Request.Context(), accountID, usage); err != nil {
 		slog.Warn("openai_quota_credits_cache_persist_failed", "account_id", accountID, "error", err)
 	} else {

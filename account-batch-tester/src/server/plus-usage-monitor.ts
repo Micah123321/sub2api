@@ -1,4 +1,4 @@
-import type { Account, PlusUsageAccountRow, PlusUsagePanel, PlusUsageTrendPoint } from '../shared/types.js'
+import type { Account, PlusUsageAccountRow, PlusUsagePanel, PlusUsageRefreshResult, PlusUsageTrendPoint } from '../shared/types.js'
 import { currentCodexUsage, isUsagePanelAccount, usagePanelPlan } from './account-inspection.js'
 import { USAGE_PLANS, type UsagePlan } from '../shared/usage-plans.js'
 import { config } from './config.js'
@@ -21,6 +21,27 @@ async function assertPortalAdminAuth(): Promise<string> {
   if (user.role !== 'admin' || user.status === 'disabled') throw new UpstreamError('代理看板读取授权不是可用管理员，无法读取 Plus 用量面板', 403, 'ADMIN_REQUIRED')
   updateSessionUser(AGENT_PORTAL_ADMIN_SESSION_HASH, user)
   return AGENT_PORTAL_ADMIN_SESSION_HASH
+}
+
+const refreshingAccounts = new Set<number>()
+
+export async function refreshUsagePanelAccount(sessionHash: string, accountId: number): Promise<PlusUsageRefreshResult> {
+  if (refreshingAccounts.has(accountId)) throw new UpstreamError('该账号正在刷新额度，请稍后查看', 409, 'QUOTA_REFRESH_IN_PROGRESS')
+  refreshingAccounts.add(accountId)
+  try {
+    const account = await upstream.getAccount(sessionHash, accountId)
+    if (account.id !== accountId || !isUsagePanelAccount(account)) throw new UpstreamError('该账号不在用量面板中', 404, 'USAGE_ACCOUNT_NOT_FOUND')
+    const result = await upstream.refreshAccountQuota(sessionHash, accountId)
+    if (typeof result?.usage_snapshot_persisted !== 'boolean' || typeof result.rate_limit_cleared !== 'boolean') {
+      throw new UpstreamError('上游未确认额度同步结果，请稍后查看面板', 502, 'QUOTA_REFRESH_UNCONFIRMED')
+    }
+    return {
+      account_id: accountId,
+      ok: result.usage_snapshot_persisted && result.cache_persisted === true && result.credits_cache_persisted === true && !result.warning_code,
+      usage_snapshot_persisted: result.usage_snapshot_persisted,
+      rate_limit_cleared: result.rate_limit_cleared
+    }
+  } finally { refreshingAccounts.delete(accountId) }
 }
 
 export async function listUsageOauthAccounts(sessionHash: string): Promise<Account[]> {
@@ -105,8 +126,8 @@ function resetBuckets(resetAt: number | null): 'lt24h' | '24to48h' | 'gt48h' | '
   return 'gt48h'
 }
 
-export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?: boolean } = {}): Promise<PlusUsagePanel> {
-  const sessionHash = await assertPortalAdminAuth()
+export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?: boolean; sessionHash?: string } = {}): Promise<PlusUsagePanel> {
+  const sessionHash = options.sessionHash ?? await assertPortalAdminAuth()
   const plans: UsagePlan[] = options.includeTeam === false ? ['plus'] : USAGE_PLANS
   const accounts = (await listUsageOauthAccounts(sessionHash)).filter(account => plans.includes(usagePanelPlan(account)!))
   collectUsageSnapshot(sessionHash, accounts, options.force === true, plans)

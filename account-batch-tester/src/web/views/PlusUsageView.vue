@@ -26,7 +26,7 @@
             <div v-if="panel.accounts_with_7d_data" class="capacity-bar" role="img" :aria-label="'7d 已用 ' + panel.utilization_percent.toFixed(1) + '%' "><div class="capacity-fill" :class="utilClass(panel.utilization_percent)" :style="{ width: Math.min(100, Math.max(0, panel.utilization_percent)) + '%' }"></div></div>
             <p class="forecast-caption">估算余量 {{ (panel.prediction.estimated_free_units ?? panel.free_units).toFixed(1) }} 单位 · {{ panel.prediction.hours_until_reset === null ? '重置时间待同步' : '覆盖账号下一次重置在 ' + formatHours(panel.prediction.hours_until_reset) + '后' }}</p>
             <p class="forecast-caption">预测覆盖 {{ panel.prediction.accounted_accounts }} / {{ panel.total_accounts }} 个账号<span v-if="excludedAccounts > 0">，另 {{ excludedAccounts }} 个因数据不足或暂不参与调度而未计入</span></p>
-            <details class="usage-explainer"><summary>预测与统计口径</summary><div class="explanation-body"><p>逐账号用 7d 已用比例除以该账号本周期已过时长，得到周期平均消耗速度；余量和速度均按套餐容量加权，再用同一批账号的总余量除以总速度。0% 账号计入余量，不稀释已有消耗速度。</p><p>预测覆盖 {{ panel.prediction.accounted_accounts }} 个账号，容量 {{ panel.prediction.estimated_capacity_units ?? panel.prediction.accounted_accounts * 100 }} 单位；折算整周期平均需求 {{ panel.prediction.full_cycle_usage_percent?.toFixed(1) ?? '—' }}%。缺失用量、重置未知或过期、非零用量周期不足 1 小时的账号暂不参与估算，停用或暂停调度的账号也不计入。</p><p>预测按当前周期均速及当前余量推算，只比较覆盖账号下一次已知重置，未计入后续分批重置补充。负载变化、5h 限制和分组约束仍会影响实际可用性。</p><p>按保守容量折算：Plus 的 7d 容量为 100 单位，Team / Business 为 500 单位（$350 / $70）；5h 按 $15 / $70 加权，并排除 7d 已用尽账号。权重为估算参数，各账号自身用量百分比保持原值。已知用量在对应窗口到期后归零，缺失用量保留未知；刷新和强制采样读取已保存的上游用量，不主动发送模型请求更新额度。</p></div></details>
+            <details class="usage-explainer"><summary>预测与统计口径</summary><div class="explanation-body"><p>逐账号用 7d 已用比例除以该账号本周期已过时长，得到周期平均消耗速度；余量和速度均按套餐容量加权，再用同一批账号的总余量除以总速度。0% 账号计入余量，不稀释已有消耗速度。</p><p>预测覆盖 {{ panel.prediction.accounted_accounts }} 个账号，容量 {{ panel.prediction.estimated_capacity_units ?? panel.prediction.accounted_accounts * 100 }} 单位；折算整周期平均需求 {{ panel.prediction.full_cycle_usage_percent?.toFixed(1) ?? '—' }}%。缺失用量、重置未知或过期、非零用量周期不足 1 小时的账号暂不参与估算，停用或暂停调度的账号也不计入。</p><p>预测按当前周期均速及当前余量推算，只比较覆盖账号下一次已知重置，未计入后续分批重置补充。负载变化、5h 限制和分组约束仍会影响实际可用性。</p><p>按保守容量折算：Plus 的 7d 容量为 100 单位，Team / Business 为 500 单位（$350 / $70）；5h 按 $15 / $70 加权，并排除 7d 已用尽账号。权重为估算参数，各账号自身用量百分比保持原值。已知用量在对应窗口到期后归零，缺失用量保留未知；顶部刷新和强制采样读取已保存的用量。账号明细中的“刷新额度”仅查询该账号的当前额度，不消耗或重置额度。</p></div></details>
           </section>
           <section class="reset-panel overview-card">
             <div class="section-subheading"><h2>7d 重置分布</h2><span>{{ panel.total_accounts }} 个账号</span></div>
@@ -52,10 +52,11 @@
           <div class="section-subheading"><h2>账号明细</h2><span>{{ panel.accounts.length }} 个账号 · 按 7d 用量排序</span></div>
           <div v-if="!mobile" class="table-wrap">
             <table class="data-table usage-table">
-              <thead><tr><th>账号</th><th>套餐</th><th>状态</th><th>5h 用量</th><th>5h 重置</th><th>7d 用量</th><th>7d 重置</th><th>调度参考</th><th>7d 预测</th></tr></thead>
+              <thead><tr><th>账号</th><th>操作</th><th>套餐</th><th>状态</th><th>5h 用量</th><th>5h 重置</th><th>7d 用量</th><th>7d 重置</th><th>调度参考</th><th>7d 预测</th></tr></thead>
               <tbody>
                 <tr v-for="row in displayRows" :key="row.id">
                   <td class="cell-name" :title="row.name">{{ row.name }}</td>
+                  <td><button type="button" class="button secondary row-refresh" :disabled="pendingRows.has(row.id)" :aria-busy="pendingRows.has(row.id)" :aria-label="row.name + '：刷新额度'" @click="refreshAccount(row.id)"><RefreshCw :size="14" :class="{ spin: pendingRows.has(row.id) }"/>{{ pendingRows.has(row.id) ? '查询中…' : '刷新额度' }}</button><small v-if="rowNotices[row.id]" class="refresh-notice" :class="rowNotices[row.id]?.tone" role="status">{{ rowNotices[row.id]?.text }}</small></td>
                   <td><span class="usage-plan" :class="row.plan">{{ row.planLabel }}</span></td>
                   <td><span class="pill" :class="row.statusClass">{{ row.statusText }}</span></td>
                   <td><div class="usage-cell"><div class="mini-bar"><div class="mini-fill" :class="row.fiveHour.barClass" :style="{ width: row.fiveHour.width }"></div></div><span>{{ row.fiveHour.percent }}</span></div></td>
@@ -71,7 +72,8 @@
           <div v-else class="mobile-account-list">
             <article v-for="row in displayRows" :key="row.id" class="mobile-account">
               <div class="mobile-account-heading"><strong :title="row.name">{{ row.name }}</strong><span class="pill" :class="row.statusClass">{{ row.statusText }}</span></div>
-              <p class="mobile-plan"><span class="usage-plan" :class="row.plan">{{ row.planLabel }}</span></p>
+              <div class="mobile-plan"><span class="usage-plan" :class="row.plan">{{ row.planLabel }}</span><button type="button" class="button secondary row-refresh" :disabled="pendingRows.has(row.id)" :aria-busy="pendingRows.has(row.id)" :aria-label="row.name + '：刷新额度'" @click="refreshAccount(row.id)"><RefreshCw :size="14" :class="{ spin: pendingRows.has(row.id) }"/>{{ pendingRows.has(row.id) ? '查询中…' : '刷新额度' }}</button></div>
+              <small v-if="rowNotices[row.id]" class="refresh-notice" :class="rowNotices[row.id]?.tone" role="status">{{ rowNotices[row.id]?.text }}</small>
               <div class="mobile-windows">
                 <div><div class="mobile-window-value"><span>5h 用量</span><strong :class="row.fiveHour.tone">{{ row.fiveHour.percent }}</strong></div><div class="mini-bar"><div class="mini-fill" :class="row.fiveHour.barClass" :style="{ width: row.fiveHour.width }"></div></div><p :title="row.fiveHour.resetTime">{{ row.fiveHourCountdown }}</p></div>
                 <div><div class="mobile-window-value"><span>7d 用量</span><strong :class="row.sevenDay.tone">{{ row.sevenDay.percent }}</strong></div><div class="mini-bar"><div class="mini-fill" :class="row.sevenDay.barClass" :style="{ width: row.sevenDay.width }"></div></div><p :title="row.sevenDay.resetTime">{{ row.sevenDayCountdown }}</p></div>
@@ -124,6 +126,9 @@ const schedulerEnabled = ref<boolean | null>(null)
 const loading = ref(false)
 const refreshing = ref(false)
 const error = ref('')
+const pendingRows = ref(new Set<number>())
+const rowNotices = ref<Record<number, { tone: 'text-muted' | 'text-warning' | 'text-danger'; text: string }>>({})
+let panelRead = 0
 const now = ref(Date.now())
 let clock: number | undefined
 let refreshTimer: number | undefined
@@ -288,26 +293,51 @@ function findNextReset(after: number): number {
   return next
 }
 
-async function load(force: boolean) {
-  if (disposed || document.hidden || loading.value || refreshing.value) return
+async function refreshAccount(id: number) {
+  if (pendingRows.value.has(id)) return
+  pendingRows.value.add(id)
+  delete rowNotices.value[id]
+  try {
+    const result = await api.refreshPlusUsageAccount(id)
+    if (disposed) return
+    let text = result.usage_snapshot_persisted ? '额度已同步' : '额度快照未同步'
+    if (result.rate_limit_cleared) text += '，旧冷却已解除'
+    if (!result.ok && result.usage_snapshot_persisted) text += '，部分更新未完成'
+    const changed = result.usage_snapshot_persisted || result.rate_limit_cleared
+    const reloaded = changed ? await load(false, true) : undefined
+    if (!disposed) rowNotices.value[id] = {
+      tone: !result.ok || reloaded === false ? 'text-warning' : 'text-muted',
+      text: text + (reloaded === false ? '；面板重读失败，仍显示上次数据' : '')
+    }
+  } catch (cause) {
+    if (!disposed) rowNotices.value[id] = { tone: 'text-danger', text: cause instanceof Error ? cause.message : '额度查询失败' }
+  } finally { pendingRows.value.delete(id) }
+}
+
+async function load(force: boolean, afterWrite = false) {
+  if (disposed || (!afterWrite && (document.hidden || loading.value || refreshing.value))) return
+  // A read begun before a confirmed write must not replace a newer panel or its timer.
+  const revision = ++panelRead
   window.clearTimeout(refreshTimer)
   refreshOnResume = false
   const started = Date.now()
   now.value = started
-  if (force) refreshing.value = true
-  else loading.value = true
+  refreshing.value = force
+  loading.value = !force
   error.value = ''
   try {
     const [usage, scheduling] = await Promise.allSettled([api.plusUsagePanel(force), api.plusUsageSchedulerStatus()])
+    if (disposed || revision !== panelRead) return
     if (usage.status === 'rejected') throw usage.reason
-    if (!disposed) {
-      panel.value = usage.value
-      schedulerEnabled.value = scheduling.status === 'fulfilled' ? scheduling.value.enabled : null
-    }
+    panel.value = usage.value
+    schedulerEnabled.value = scheduling.status === 'fulfilled' ? scheduling.value.enabled : null
+    return true
   } catch (cause) {
-    if (!disposed) error.value = cause instanceof Error ? cause.message : '读取 Plus 用量面板失败'
+    if (disposed || revision !== panelRead) return
+    error.value = cause instanceof Error ? cause.message : '读取 Plus 用量面板失败'
+    return false
   } finally {
-    if (!disposed) {
+    if (!disposed && revision === panelRead) {
       loading.value = false
       refreshing.value = false
       if (!document.hidden) {
@@ -370,7 +400,11 @@ onUnmounted(() => {
 .plan-breakdown { overflow-wrap: anywhere; }
 .usage-plan { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 6px; background: var(--surface-subtle); color: var(--text-secondary); font-size: 12px; font-weight: 600; }
 .usage-plan.team, .usage-plan.business { background: var(--accent-soft); color: var(--accent); }
-.mobile-plan { margin: 8px 0 0; }
+.mobile-plan { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 8px; }
+.row-refresh { min-width: 94px; min-height: 32px; padding: 5px 10px; font-size: 13px; white-space: nowrap; }
+.refresh-notice { display: block; max-width: 18em; margin-top: 5px; white-space: normal; overflow-wrap: anywhere; font-size: 12px; line-height: 1.5; }
+.mobile-account .refresh-notice { margin-left: auto; text-align: right; }
+.mobile-account .row-refresh { min-height: 40px; }
 .overview-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 20px; align-items: start; }
 .overview-card { min-width: 0; margin-top: 0; padding: 24px; border: 1px solid var(--border); border-radius: 16px; background: var(--surface); }
 .section-subheading { padding: 0; min-height: auto; margin-bottom: 22px; align-items: center; }
