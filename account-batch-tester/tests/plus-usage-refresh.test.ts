@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildApp } from '../src/server/app.js'
+import { api } from '../src/web/api.js'
 import { createSession, db, getSession } from '../src/server/database.js'
 import { upstream, UpstreamError } from '../src/server/upstream.js'
 import type { Account, UpstreamUser } from '../src/shared/types.js'
@@ -21,6 +22,23 @@ afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals() })
 afterAll(async () => { await app.close() })
 
 describe('manual subscription quota refresh', () => {
+  it('sends JSON through the real frontend client and Fastify parser even with chunked framing', async () => {
+    vi.spyOn(upstream, 'getAccount').mockResolvedValue(sample)
+    const refresh = vi.spyOn(upstream, 'refreshAccountQuota').mockResolvedValue(success)
+    const legacy = await app.inject({ method: 'POST', url: path(), cookies: { sid }, headers: { 'transfer-encoding': 'chunked' } })
+    expect(legacy.statusCode).toBe(415)
+    expect(refresh).not.toHaveBeenCalled()
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init: RequestInit) => {
+      const headers = Object.fromEntries(new Headers(init.headers).entries())
+      expect(headers['content-type']).toBe('application/json')
+      expect(init.body).toBe('{}')
+      const response = await app.inject({ method: 'POST', url, cookies: { sid }, headers: { ...headers, 'transfer-encoding': 'chunked' }, payload: String(init.body) })
+      return new Response(response.body, { status: response.statusCode, headers: { 'content-type': 'application/json' } })
+    }))
+    expect(await api.refreshPlusUsageAccount(42)).toEqual({ account_id: 42, ok: true, usage_snapshot_persisted: true, rate_limit_cleared: false })
+    expect(refresh).toHaveBeenCalledExactlyOnceWith(hash, 42)
+  })
+
   it('requires a currently active admin before looking up any target', async () => {
     const get = vi.spyOn(upstream, 'getAccount'), refresh = vi.spyOn(upstream, 'refreshAccountQuota')
     const anonymous = await app.inject({ method: 'POST', url: path() })
