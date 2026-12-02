@@ -455,7 +455,9 @@ func TestOpenAIQuotaRefreshRejectsInvalidPresentWindows(t *testing.T) {
 			require.False(t, available)
 			require.NotContains(t, updates, "codex_usage_updated_at")
 			require.NotContains(t, updates, "codex_quota_usage_snapshot")
-			require.NotContains(t, updates, "codex_30d_used_percent", "partial observations must not clear absent windows")
+			for key, value := range updates {
+				require.NotNil(t, value, "partial observations must not clear absent windows: %s", key)
+			}
 		})
 	}
 }
