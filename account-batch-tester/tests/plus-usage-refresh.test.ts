@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildApp } from '../src/server/app.js'
 import { api } from '../src/web/api.js'
+import { Readable } from 'node:stream'
 import { createSession, db, getSession } from '../src/server/database.js'
 import { upstream, UpstreamError } from '../src/server/upstream.js'
 import type { Account, UpstreamUser } from '../src/shared/types.js'
@@ -14,6 +15,9 @@ const send = (id: string | number = 42) => app.inject({ method: 'POST', url: pat
 
 beforeAll(async () => {
   app = await buildApp()
+  app.addHook('onRequest', async request => {
+    if (request.headers['transfer-encoding'] === 'chunked') expect(request.headers['content-length']).toBeUndefined()
+  })
   sid = createSession({ user: admin, accessToken: 'synthetic-session', expiresIn: 3600 })
   hash = getSession(sid)!.idHash
 })
@@ -32,7 +36,9 @@ describe('manual subscription quota refresh', () => {
       const headers = Object.fromEntries(new Headers(init.headers).entries())
       expect(headers['content-type']).toBe('application/json')
       expect(init.body).toBe('{}')
-      const response = await app.inject({ method: 'POST', url, cookies: { sid }, headers: { ...headers, 'transfer-encoding': 'chunked' }, payload: String(init.body) })
+      expect(init.method).toBe('POST')
+      expect(init.credentials).toBe('include')
+      const response = await app.inject({ method: init.method as 'POST', url, cookies: { sid }, headers: { ...headers, 'transfer-encoding': 'chunked' }, payload: Readable.from([String(init.body)]) })
       return new Response(response.body, { status: response.statusCode, headers: { 'content-type': 'application/json' } })
     }))
     expect(await api.refreshPlusUsageAccount(42)).toEqual({ account_id: 42, ok: true, usage_snapshot_persisted: true, rate_limit_cleared: false })
