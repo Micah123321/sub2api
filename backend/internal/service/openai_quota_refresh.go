@@ -140,8 +140,8 @@ func cloneQuotaRefreshTime(value *time.Time) *time.Time {
 }
 
 // Windows are identified by their actual duration, never their slot order.
-// Partial windows can update the display, but cannot advance shared freshness
-// or certify that the full quota snapshot was synchronized.
+// A complete observation has at least one window and validates every present
+// window; unused slots do not imply an incomplete upstream response.
 func buildOpenAIQuotaRefreshUpdates(account *Account, usage *OpenAIQuotaUsage, now time.Time) (map[string]any, bool, bool) {
 	updates := make(map[string]any)
 	limits := quotaRefreshRateLimit(account, usage)
@@ -157,7 +157,6 @@ func buildOpenAIQuotaRefreshUpdates(account *Account, usage *OpenAIQuotaUsage, n
 	seen := make(map[string]bool, 2)
 	for _, window := range []*OpenAIRateLimitWindow{limits.PrimaryWindow, limits.SecondaryWindow} {
 		if window == nil {
-			valid = false
 			continue
 		}
 		prefix := ""
@@ -166,6 +165,8 @@ func buildOpenAIQuotaRefreshUpdates(account *Account, usage *OpenAIQuotaUsage, n
 			prefix = "codex_5h_"
 		case 7 * 24 * 60 * 60:
 			prefix = "codex_7d_"
+		case 30 * 24 * 60 * 60:
+			prefix = "codex_30d_"
 		default:
 			valid = false
 			continue
@@ -187,8 +188,37 @@ func buildOpenAIQuotaRefreshUpdates(account *Account, usage *OpenAIQuotaUsage, n
 		updates[prefix+"reset_after_seconds"] = reset.Unix() - fetchedAt.Unix()
 		available = available && window.UsedPercent < 100
 	}
-	complete := valid && seen["codex_5h_"] && seen["codex_7d_"]
+	complete := valid && len(seen) > 0
 	if complete {
+		// Canonical windows replace the raw slot cache, whose slot meaning may have changed.
+		for _, prefix := range []string{"codex_primary_", "codex_secondary_"} {
+			for _, suffix := range []string{"used_percent", "window_minutes", "reset_at", "reset_after_seconds"} {
+				updates[prefix+suffix] = nil
+			}
+		}
+		// Null absent canonical windows so old exhaustion cannot survive a plan change.
+		for _, prefix := range []string{"codex_5h_", "codex_7d_", "codex_30d_"} {
+			if !seen[prefix] {
+				for _, suffix := range []string{"used_percent", "window_minutes", "reset_at", "reset_after_seconds"} {
+					updates[prefix+suffix] = nil
+				}
+			}
+		}
+		rateLimit := map[string]any{
+			"primary_window":   limits.PrimaryWindow,
+			"secondary_window": limits.SecondaryWindow,
+		}
+		if limits.allowedPresent {
+			rateLimit["allowed"] = limits.Allowed
+		}
+		if limits.limitReachedPresent {
+			rateLimit["limit_reached"] = limits.LimitReached
+		}
+		updates["codex_quota_usage_snapshot"] = map[string]any{
+			"plan_type":  usage.PlanType,
+			"rate_limit": rateLimit,
+			"fetched_at": usage.FetchedAt,
+		}
 		updates["codex_usage_updated_at"] = fetchedAt.UTC().Format(time.RFC3339)
 	}
 	return updates, complete, complete && available

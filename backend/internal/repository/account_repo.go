@@ -2852,8 +2852,8 @@ func (r *accountRepository) AutoPauseExpiredAccounts(ctx context.Context, now ti
 	return int64(len(accountIDs)), nil
 }
 
-// PersistOpenAIQuotaRefreshIfUnchanged binds the display snapshot, optional
-// global cooldown clear and durable scheduler invalidation in one statement.
+// PersistOpenAIQuotaRefreshIfUnchanged binds the display snapshot, known plan
+// merge, optional global cooldown clear and scheduler invalidation in one statement.
 // Even a snapshot-only write must match the observed row and 429 generation.
 func (r *accountRepository) PersistOpenAIQuotaRefreshIfUnchanged(ctx context.Context, observed *service.Account, updates map[string]any, clearRateLimit bool) (bool, error) {
 	if r == nil || r.sql == nil {
@@ -2873,6 +2873,14 @@ func (r *accountRepository) PersistOpenAIQuotaRefreshIfUnchanged(ctx context.Con
 		WITH updated AS (
 			UPDATE accounts AS a
 			SET extra = COALESCE(a.extra, '{}'::jsonb) || $1::jsonb,
+				credentials = CASE
+					WHEN a.parent_account_id IS NULL
+						AND $1::jsonb->'codex_quota_usage_snapshot'->>'plan_type'
+							IN ('free', 'plus', 'pro', 'team', 'business', 'enterprise', 'edu')
+					THEN COALESCE(a.credentials, '{}'::jsonb) || jsonb_build_object(
+						'plan_type', $1::jsonb->'codex_quota_usage_snapshot'->>'plan_type')
+					ELSE a.credentials
+				END,
 				rate_limited_at = CASE WHEN $2 THEN NULL ELSE a.rate_limited_at END,
 				rate_limit_reset_at = CASE WHEN $2 THEN NULL ELSE a.rate_limit_reset_at END,
 				updated_at = GREATEST(clock_timestamp(), a.updated_at + INTERVAL '1 microsecond')

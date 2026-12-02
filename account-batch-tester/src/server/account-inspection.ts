@@ -61,6 +61,7 @@ export function isUsagePanelAccount(account: Account): boolean {
 }
 
 export function codexSevenDayUsagePercent(account: Account): number | null {
+  if (account.extra?.codex_7d_used_percent === null) return null
   const direct = readNumber(account.extra, ['codex_7d_used_percent', 'codex_secondary_used_percent', 'seven_day_used_percent', 'usage_7d_percent'])
     ?? readNumber(account.credentials, ['codex_7d_used_percent', 'seven_day_used_percent', 'usage_7d_percent'])
     ?? readNumber(account as unknown as Record<string, unknown>, ['codex_7d_used_percent', 'seven_day_used_percent', 'usage_7d_percent'])
@@ -98,6 +99,7 @@ export function isPlusRateLimitRefreshAccount(account: Account): boolean {
 }
 
 export function codexFiveHourUsagePercent(account: Account): number | null {
+  if (account.extra?.codex_5h_used_percent === null) return null
   const direct = readNumber(account.extra, ['codex_5h_used_percent', 'codex_primary_used_percent', 'five_hour_used_percent'])
     ?? readNumber(account.credentials, ['codex_5h_used_percent', 'five_hour_used_percent'])
   if (direct !== null) return direct
@@ -127,6 +129,7 @@ export function currentCodexUsage(account: Account, now = Date.now()) {
 }
 
 export function codexWindowResetAt(account: Account, window: '5h' | '7d', now = Date.now()): number | null {
+  if (account.extra?.['codex_' + window + '_reset_at'] === null) return null
   const suffix = window === '5h' ? '5h' : '7d'
   const alternate = window === '5h' ? 'primary' : 'secondary'
   const resetAt = parseResetDate(readRaw(account.extra, ['codex_' + suffix + '_reset_at']))

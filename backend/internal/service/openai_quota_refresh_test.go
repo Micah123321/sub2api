@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -140,7 +141,6 @@ func TestOpenAIQuotaRefreshRequiresExplicitRecoveryEvidence(t *testing.T) {
 		{"negative percent", `"used_percent":0`, `"used_percent":-1`, false},
 		{"invalid percent", `"used_percent":0`, `"used_percent":101`, false},
 		{"missing duration", `"limit_window_seconds":18000,`, "", false},
-		{"missing window", `"secondary_window":`, `"unused_window":`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			payload := strings.ReplaceAll(quotaRefreshPayload(time.Now()), tc.old, tc.replacement)
@@ -151,6 +151,19 @@ func TestOpenAIQuotaRefreshRequiresExplicitRecoveryEvidence(t *testing.T) {
 			require.False(t, result.RateLimitCleared)
 			require.Equal(t, tc.complete, result.UsageSnapshotPersisted)
 			require.Equal(t, before, *repo.accounts[42].RateLimitResetAt)
+			if tc.complete {
+				snapshot := repo.accounts[42].Extra["codex_quota_usage_snapshot"].(map[string]any)
+				limits := snapshot["rate_limit"].(map[string]any)
+				if strings.Contains(tc.name, "allowed") && (strings.Contains(tc.name, "missing") || strings.Contains(tc.name, "null")) {
+					require.NotContains(t, limits, "allowed")
+				}
+				if strings.Contains(tc.name, "limit reached") && (strings.Contains(tc.name, "missing") || strings.Contains(tc.name, "null")) {
+					require.NotContains(t, limits, "limit_reached")
+				}
+			} else {
+				require.NotContains(t, repo.accounts[42].Extra, "codex_quota_usage_snapshot")
+				require.NotContains(t, repo.accounts[42].Extra, "codex_usage_updated_at")
+			}
 			if !tc.complete || strings.Contains(tc.name, "missing") || strings.Contains(tc.name, "null") {
 				require.NotEmpty(t, result.WarningCode)
 			}
@@ -165,8 +178,10 @@ func TestOpenAIQuotaRefreshNewerGenerationAndFailuresPreserved(t *testing.T) {
 			if tc == "query failure" {
 				status = http.StatusBadGateway
 			}
-			svc, repo := newQuotaRefreshTestService(t, quotaRefreshPayload(time.Now()), status)
+			payload := strings.Replace(quotaRefreshPayload(time.Now()), `{`, `{"plan_type":"plus",`, 1)
+			svc, repo := newQuotaRefreshTestService(t, payload, status)
 			current := repo.accounts[42]
+			current.Credentials["plan_type"] = "free"
 			original := *current.RateLimitResetAt
 			if tc == "new 429" || tc == "new usage" {
 				repo.beforeWrite = func() {
@@ -207,19 +222,31 @@ func TestOpenAIQuotaRefreshNewerGenerationAndFailuresPreserved(t *testing.T) {
 				require.Equal(t, 100.0, current.Extra["codex_7d_used_percent"])
 			}
 			require.NotContains(t, current.Extra, openaiQuotaCreditsKey)
+			require.NotContains(t, current.Extra, "codex_quota_usage_snapshot")
+			require.Equal(t, "free", current.Credentials["plan_type"])
 		})
 	}
 }
 
 func TestOpenAIQuotaRefreshNullEnvelopeAndWindow(t *testing.T) {
 	for _, input := range []string{`{}`, `{"rate_limit":null}`, `{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":null,"secondary_window":null}}`} {
-		svc, repo := newQuotaRefreshTestService(t, input, http.StatusOK)
+		var payload map[string]any
+		require.NoError(t, json.Unmarshal([]byte(input), &payload))
+		payload["plan_type"] = "plus"
+		data, err := json.Marshal(payload)
+		require.NoError(t, err)
+		svc, repo := newQuotaRefreshTestService(t, string(data), http.StatusOK)
+		previousSnapshot := map[string]any{"fixture": "previous"}
+		repo.accounts[42].Extra["codex_quota_usage_snapshot"] = previousSnapshot
+		repo.accounts[42].Extra["codex_usage_updated_at"] = "previous"
 		result, err := svc.RefreshQuota(context.Background(), 42)
 		require.NoError(t, err)
 		require.False(t, result.UsageSnapshotPersisted)
 		require.False(t, result.RateLimitCleared)
 		require.NotEmpty(t, result.WarningCode)
 		require.Equal(t, 100.0, repo.accounts[42].Extra["codex_7d_used_percent"])
+		require.Equal(t, previousSnapshot, repo.accounts[42].Extra["codex_quota_usage_snapshot"])
+		require.Equal(t, "previous", repo.accounts[42].Extra["codex_usage_updated_at"])
 		require.NotNil(t, repo.accounts[42].RateLimitResetAt)
 	}
 }
@@ -282,4 +309,171 @@ func TestOpenAIQuotaRefreshSparkUsesAdditionalWindowsWithoutRecovery(t *testing.
 	require.False(t, result.RateLimitCleared)
 	require.Equal(t, 0.0, repo.accounts[42].Extra["codex_7d_used_percent"])
 	require.NotNil(t, repo.accounts[42].RateLimitResetAt)
+}
+
+func TestOpenAIQuotaRefreshProductionSingleWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name, plan, prefix string
+		duration           int64
+		percent            float64
+		allowed, reached   bool
+		clear              bool
+	}{
+		{"4660 free monthly", "free", "codex_30d_", 2592000, 0, true, false, true},
+		{"2977 plus weekly available", "plus", "codex_7d_", 604800, 0, true, false, true},
+		{"4763 plus weekly exhausted", "plus", "codex_7d_", 604800, 100, false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now().UTC().Truncate(time.Second)
+			payload := fmt.Sprintf(`{"plan_type":%q,"email":"fixture@example.invalid","user_id":"fixture-user","account_id":"fixture-account","rate_limit":{"allowed":%t,"limit_reached":%t,"primary_window":{"used_percent":%g,"limit_window_seconds":%d,"reset_after_seconds":%d,"reset_at":%d,"identity":"discard"}},"credits":{"has_credits":false,"unlimited":false,"balance":"0"}}`,
+				tc.plan, tc.allowed, tc.reached, tc.percent, tc.duration, tc.duration, now.Unix()+tc.duration)
+			svc, repo := newQuotaRefreshTestService(t, payload, http.StatusOK)
+			account := repo.accounts[42]
+			for _, prefix := range []string{"codex_5h_", "codex_7d_", "codex_30d_"} {
+				for _, suffix := range []string{"used_percent", "window_minutes", "reset_at", "reset_after_seconds"} {
+					account.Extra[prefix+suffix] = "stale"
+				}
+			}
+			result, err := svc.RefreshQuota(context.Background(), 42)
+			require.NoError(t, err)
+			require.True(t, result.UsageSnapshotPersisted)
+			require.True(t, result.CreditsCachePersisted)
+			require.True(t, result.CachePersisted)
+			require.Empty(t, result.WarningCode)
+			require.Equal(t, tc.clear, result.RateLimitCleared)
+			require.Equal(t, tc.clear, account.RateLimitResetAt == nil)
+			require.Equal(t, tc.percent, account.Extra[tc.prefix+"used_percent"])
+			require.Equal(t, tc.duration/60, account.Extra[tc.prefix+"window_minutes"])
+			for _, prefix := range []string{"codex_5h_", "codex_7d_", "codex_30d_"} {
+				if prefix == tc.prefix {
+					continue
+				}
+				for _, suffix := range []string{"used_percent", "window_minutes", "reset_at", "reset_after_seconds"} {
+					require.Contains(t, account.Extra, prefix+suffix)
+					require.Nil(t, account.Extra[prefix+suffix])
+				}
+			}
+			data, err := json.Marshal(account.Extra["codex_quota_usage_snapshot"])
+			require.NoError(t, err)
+			var snapshot map[string]any
+			require.NoError(t, json.Unmarshal(data, &snapshot))
+			require.Len(t, snapshot, 3)
+			require.Equal(t, tc.plan, snapshot["plan_type"])
+			require.EqualValues(t, result.FetchedAt, snapshot["fetched_at"])
+			limits := snapshot["rate_limit"].(map[string]any)
+			require.Equal(t, tc.allowed, limits["allowed"])
+			require.Equal(t, tc.reached, limits["limit_reached"])
+			require.Nil(t, limits["secondary_window"])
+			window := limits["primary_window"].(map[string]any)
+			require.Len(t, window, 4)
+			require.EqualValues(t, tc.duration, window["limit_window_seconds"])
+			require.Equal(t, tc.percent, window["used_percent"])
+			require.NotContains(t, string(data), "fixture")
+			require.NotContains(t, string(data), "identity")
+			require.Equal(t, 1, repo.writes)
+			require.Zero(t, repo.extraUpdateCalls)
+		})
+	}
+}
+
+func TestOpenAIQuotaRefreshSingleWindowSlots(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, duration := range []int64{18000, 604800, 2592000} {
+		for _, slot := range []string{"missing secondary", "null secondary", "only secondary"} {
+			t.Run(fmt.Sprintf("%d/%s", duration, slot), func(t *testing.T) {
+				window := fmt.Sprintf(`{"used_percent":0,"limit_window_seconds":%d,"reset_after_seconds":%d}`, duration, duration)
+				windows := `"primary_window":` + window
+				switch slot {
+				case "null secondary":
+					windows += `,"secondary_window":null`
+				case "only secondary":
+					windows = `"primary_window":null,"secondary_window":` + window
+				}
+				var usage OpenAIQuotaUsage
+				require.NoError(t, json.Unmarshal([]byte(`{"plan_type":"plus","rate_limit":{"allowed":true,"limit_reached":false,`+windows+"}}"), &usage))
+				usage.FetchedAt = now.Unix()
+				updates, complete, available := buildOpenAIQuotaRefreshUpdates(&Account{}, &usage, now)
+				require.True(t, complete)
+				require.True(t, available)
+				require.Contains(t, updates, "codex_quota_usage_snapshot")
+				require.Equal(t, now.Format(time.RFC3339), updates["codex_usage_updated_at"])
+			})
+		}
+	}
+}
+
+func TestOpenAIQuotaRefreshRejectsInvalidPresentWindows(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name   string
+		mutate func(*OpenAIQuotaUsage)
+	}{
+		{"all null", func(u *OpenAIQuotaUsage) { u.RateLimit.PrimaryWindow, u.RateLimit.SecondaryWindow = nil, nil }},
+		{"unknown duration", func(u *OpenAIQuotaUsage) { u.RateLimit.SecondaryWindow.LimitWindowSeconds = 86400 }},
+		{"duplicate 5h", func(u *OpenAIQuotaUsage) {
+			u.RateLimit.SecondaryWindow.LimitWindowSeconds = 18000
+			u.RateLimit.SecondaryWindow.ResetAt = now.Add(time.Hour).Unix()
+			u.RateLimit.SecondaryWindow.ResetAfterSeconds = 3600
+		}},
+		{"duplicate 7d", func(u *OpenAIQuotaUsage) { u.RateLimit.PrimaryWindow.LimitWindowSeconds = 604800 }},
+		{"duplicate 30d", func(u *OpenAIQuotaUsage) {
+			u.RateLimit.PrimaryWindow.LimitWindowSeconds = 2592000
+			u.RateLimit.SecondaryWindow.LimitWindowSeconds = 2592000
+		}},
+		{"one missing percent", func(u *OpenAIQuotaUsage) { u.RateLimit.SecondaryWindow.usedPercentPresent = false }},
+		{"nan percent", func(u *OpenAIQuotaUsage) { u.RateLimit.SecondaryWindow.UsedPercent = math.NaN() }},
+		{"infinite percent", func(u *OpenAIQuotaUsage) { u.RateLimit.SecondaryWindow.UsedPercent = math.Inf(1) }},
+		{"absolute past", func(u *OpenAIQuotaUsage) { u.RateLimit.PrimaryWindow.ResetAt = now.Add(-time.Second).Unix() }},
+		{"absolute at now", func(u *OpenAIQuotaUsage) { u.RateLimit.PrimaryWindow.ResetAt = now.Unix() }},
+		{"absolute negative", func(u *OpenAIQuotaUsage) { u.RateLimit.PrimaryWindow.ResetAt = -1 }},
+		{"absolute beyond window", func(u *OpenAIQuotaUsage) {
+			u.RateLimit.PrimaryWindow.ResetAt = now.Add(5*time.Hour + time.Second).Unix()
+		}},
+		{"relative zero", func(u *OpenAIQuotaUsage) {
+			u.RateLimit.PrimaryWindow.ResetAt, u.RateLimit.PrimaryWindow.ResetAfterSeconds = 0, 0
+		}},
+		{"relative negative", func(u *OpenAIQuotaUsage) {
+			u.RateLimit.PrimaryWindow.ResetAt, u.RateLimit.PrimaryWindow.ResetAfterSeconds = 0, -1
+		}},
+		{"relative beyond window", func(u *OpenAIQuotaUsage) {
+			u.RateLimit.PrimaryWindow.ResetAt, u.RateLimit.PrimaryWindow.ResetAfterSeconds = 0, 18001
+		}},
+		{"relative expired during query", func(u *OpenAIQuotaUsage) {
+			u.FetchedAt = now.Add(-2 * time.Hour).Unix()
+			u.RateLimit.PrimaryWindow.ResetAt = 0
+		}},
+		{"future fetched at", func(u *OpenAIQuotaUsage) { u.FetchedAt = now.Add(time.Second).Unix() }},
+		{"missing fetched at", func(u *OpenAIQuotaUsage) { u.FetchedAt = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var usage OpenAIQuotaUsage
+			require.NoError(t, json.Unmarshal([]byte(quotaRefreshPayload(now)), &usage))
+			usage.FetchedAt = now.Unix()
+			tc.mutate(&usage)
+			updates, complete, available := buildOpenAIQuotaRefreshUpdates(&Account{}, &usage, now)
+			require.False(t, complete)
+			require.False(t, available)
+			require.NotContains(t, updates, "codex_usage_updated_at")
+			require.NotContains(t, updates, "codex_quota_usage_snapshot")
+			require.NotContains(t, updates, "codex_30d_used_percent", "partial observations must not clear absent windows")
+		})
+	}
+}
+
+func TestOpenAIQuotaRefreshSingleWindowDoesNotReviveRawSlots(t *testing.T) {
+	now := time.Now()
+	var usage OpenAIQuotaUsage
+	require.NoError(t, json.Unmarshal([]byte(`{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":0,"limit_window_seconds":604800,"reset_after_seconds":604800}}}`), &usage))
+	usage.FetchedAt = now.Unix()
+	updates, complete, available := buildOpenAIQuotaRefreshUpdates(&Account{}, &usage, now)
+	require.True(t, complete)
+	require.True(t, available)
+	extra := map[string]any{"codex_primary_used_percent": 100.0, "codex_primary_window_minutes": 300, "codex_primary_reset_after_seconds": 3600}
+	for key, value := range updates {
+		extra[key] = value
+	}
+	five, week := openAICanonicalQuotaWindows(extra, now)
+	require.False(t, five.hasUsed)
+	require.True(t, week.hasUsed)
+	require.Equal(t, 0.0, week.usedPercent)
 }
