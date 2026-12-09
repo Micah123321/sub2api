@@ -662,9 +662,11 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 	response := func(status string) map[string]any {
 		return map[string]any{"id": id, "object": "response", "created_at": time.Now().Unix(), "status": status, "model": state.Model, "output": outputs, "usage": usage}
 	}
-	fail := func(message string) {
+	fail := func(message string, statuses ...int) {
+		status := http.StatusServiceUnavailable
+		if len(statuses) > 0 { status = statuses[0] }
 		r := response("failed")
-		r["error"] = map[string]any{"code": "dot_upstream_error", "message": message}
+		r["error"] = map[string]any{"code": "dot_upstream_error", "message": message, "status_code": status}
 		emit("response.failed", map[string]any{"response": r})
 	}
 	if !emit("response.created", map[string]any{"response": response("in_progress")}) {
@@ -729,7 +731,7 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 	}
 	finish := func() bool {
 		if err := dotSave(id, state); err != nil {
-			fail(err.Error())
+			fail(err.Error(), http.StatusBadRequest)
 			return false
 		}
 		for i, item := range outputs {
@@ -764,7 +766,9 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 			}
 			env := event.data
 			if (env.Get("error").Exists() && env.Get("error").Type != gjson.Null) || (env.Get("code").Exists() && env.Get("code").String() != "0" && env.Get("code").String() != "OK") {
-				fail("Dot stream returned an RPC error")
+				code := env.Get("error.code")
+			if !code.Exists() { code = env.Get("code") }
+			fail("Dot stream returned an RPC error", dotGRPCStatus(code))
 				return
 			}
 			if tc := env.Get("result.serverRequest.itemToolCall"); tc.Exists() {
@@ -921,7 +925,9 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 					}
 					status := p.Get("turn.status").String()
 					if p.Get("turn.error").Exists() && p.Get("turn.error").Type != gjson.Null || status != "TURN_STATUS_COMPLETED" && status != "completed" {
-						fail("Dot turn did not complete successfully")
+						statusCode := http.StatusServiceUnavailable
+					if code := p.Get("turn.error.code"); code.Exists() { statusCode = dotGRPCStatus(code) }
+					fail("Dot turn did not complete successfully", statusCode)
 						return
 					}
 					completed = finish()

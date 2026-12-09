@@ -215,5 +215,8 @@ func (s *OpenAIGatewayService) selectProtectedOpenAIPlusPrevious(ctx context.Con
 }
 
 func (s *OpenAIGatewayService) isOpenAIPlusUsageBlocked(ctx context.Context, a *Account) bool {
+	if a == nil || a.IsOpenAIDotEnabled() {
+		return false
+	}
 	return s.isOpenAIPlusUsageSchedulerEnabled(ctx) && openAIPlusUsageExhausted(a, time.Now())
 }

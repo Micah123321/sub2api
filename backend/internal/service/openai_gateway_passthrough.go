@@ -1680,6 +1680,13 @@ func (s *OpenAIGatewayService) handleOpenAIStreamTerminalAccountSideEffects(
 	headers http.Header,
 	canonicalModel ...string,
 ) (int, bool) {
+	if account.IsOpenAIDotEnabled() && gjson.GetBytes(payload, "response.error.code").String() == "dot_upstream_error" {
+		status := int(gjson.GetBytes(payload, "response.error.status_code").Int())
+		if status >= 500 && status <= 599 {
+			s.handleOpenAIDotSchedulingError(account, status, headers, payload, firstNonEmpty(canonicalModel...))
+			return status, false
+		}
+	}
 	statusCode := openAIStreamFailureStatus(payload, message)
 	if statusCode == http.StatusServiceUnavailable && (account == nil || account.Platform != PlatformOpenAI) {
 		return statusCode, false
