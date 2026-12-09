@@ -260,12 +260,14 @@ export interface PlusUsageRefreshResult {
 }
 
 export interface DotUsageWindow {
+  total_tokens?: number
+  unclassified_requests?: number
   requests: number
   input_tokens: number
   output_tokens: number
   cost_usd: number
 }
-export interface AccountDotUsage { five_hour: DotUsageWindow; seven_day: DotUsageWindow }
+export interface AccountDotUsage { five_hour: DotUsageWindow; seven_day: DotUsageWindow; normal?: { five_hour: DotUsageWindow; seven_day: DotUsageWindow } }
 export type DotMode = 'normal' | 'manual_dot' | 'auto_dot'
 export type DotFallbackReason = '7d_exhausted' | '5h_pool_pressure'
 

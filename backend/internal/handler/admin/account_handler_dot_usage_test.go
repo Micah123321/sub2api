@@ -48,7 +48,7 @@ func TestAccountHandlerGetDotUsageBatch(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Equal(t, []int64{7, 8}, repo.ids)
 	require.Equal(t, 1, repo.calls)
-	require.JSONEq(t, `{"code":0,"message":"success","data":{"accounts":{"7":{"five_hour":{"requests":2,"input_tokens":24,"output_tokens":6,"cost_usd":0.75},"seven_day":{"requests":3,"input_tokens":36,"output_tokens":9,"cost_usd":1.25}},"8":{"five_hour":{"requests":0,"input_tokens":0,"output_tokens":0,"cost_usd":0},"seven_day":{"requests":0,"input_tokens":0,"output_tokens":0,"cost_usd":0}}},"history_complete":false}}`, rec.Body.String())
+	require.JSONEq(t, `{"code":0,"message":"success","data":{"accounts":{"7":{"five_hour":{"requests":2,"input_tokens":24,"output_tokens":6,"total_tokens":0,"unclassified_requests":0,"cost_usd":0.75},"seven_day":{"requests":3,"input_tokens":36,"output_tokens":9,"total_tokens":0,"unclassified_requests":0,"cost_usd":1.25}},"8":{"five_hour":{"requests":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"unclassified_requests":0,"cost_usd":0},"seven_day":{"requests":0,"input_tokens":0,"output_tokens":0,"total_tokens":0,"unclassified_requests":0,"cost_usd":0}}},"history_complete":false}}`, rec.Body.String())
 }
 
 func TestAccountHandlerGetDotUsageBatchValidation(t *testing.T) {

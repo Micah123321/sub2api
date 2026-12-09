@@ -144,10 +144,10 @@ export function accountDotMode(account: Account): { mode: DotMode; reason: DotFa
 
 function readDotWindow(value: unknown): DotUsageWindow | null {
   if (!value || typeof value !== 'object') return null
-  const { requests, input_tokens, output_tokens, cost_usd } = value as Partial<DotUsageWindow>
+  const { requests, input_tokens, output_tokens, cost_usd, total_tokens, unclassified_requests } = value as Partial<DotUsageWindow>
   const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
   if (!count(requests) || !count(input_tokens) || !count(output_tokens) || typeof cost_usd !== 'number' || !Number.isFinite(cost_usd) || cost_usd < 0) return null
-  return { requests, input_tokens, output_tokens, cost_usd }
+  return { requests, input_tokens, output_tokens, cost_usd, ...(count(total_tokens) ? { total_tokens } : {}), ...(count(unclassified_requests) ? { unclassified_requests } : {}) }
 }
 
 export async function loadDotUsage(sessionHash: string, ids: number[]): Promise<Map<number, AccountDotUsage>> {
@@ -163,7 +163,11 @@ export async function loadDotUsage(sessionHash: string, ids: number[]): Promise<
         if (!entry || typeof entry !== 'object') continue
         const windows = entry as Partial<Record<keyof AccountDotUsage, unknown>>
         const five_hour = readDotWindow(windows.five_hour), seven_day = readDotWindow(windows.seven_day)
-        if (five_hour && seven_day) usage.set(id, { five_hour, seven_day })
+        if (five_hour && seven_day) {
+          const normal = windows.normal as Partial<AccountDotUsage> | undefined
+          const normalFive = readDotWindow(normal?.five_hour), normalSeven = readDotWindow(normal?.seven_day)
+          usage.set(id, { five_hour, seven_day, ...(normalFive && normalSeven ? { normal: { five_hour: normalFive, seven_day: normalSeven } } : {}) })
+        }
       }
     } catch (error) {
       // A missing endpoint or invalid session affects every remaining batch.

@@ -57,11 +57,11 @@
 
         <section class="accounts-panel overview-card">
           <div class="section-subheading"><h2>账号明细</h2><span>{{ panel.accounts.length }} 个账号 · 按 7d 用量排序</span></div>
-          <p class="dot-caption">Dot 5h / 7d 是最近 5 小时和 7 天已记录的实际请求用量，不是额外额度。统计自新版本起记录，旧版本期间的用量未知。</p>
+          <p class="dot-caption">两种模式独立展示，切换模式不隐藏已有用量。请求、tokens（含缓存）和费用按最近 5h / 7d 滚动统计；普通额度按上游周期重置。Dot 滚动统计无固定重置时间；旧记录未确认归属时标记为历史待区分。</p>
           <button v-if="mobile" class="button secondary mobile-layout-toggle" type="button" :aria-pressed="mobileTable" @click="mobileTable = !mobileTable"><Table2 :size="15"/>{{ mobileTable ? '切换为卡片' : '切换为横向表格' }}</button>
           <div v-if="!mobile || mobileTable" class="table-wrap" role="region" aria-label="账号用量明细" tabindex="0">
             <table class="data-table usage-table">
-              <thead><tr><th>账号</th><th>操作</th><th>套餐</th><th>状态</th><th>当前模式</th><th>Dot 5h</th><th>Dot 7d</th><th>5h 用量</th><th>5h 重置</th><th>7d 用量</th><th>7d 重置</th><th>调度参考</th><th>7d 预测</th></tr></thead>
+              <thead><tr><th>账号</th><th>操作</th><th>套餐</th><th>状态</th><th>当前模式</th><th>普通模式用量</th><th>Dot 模式用量</th><th>调度参考</th><th>7d 预测</th></tr></thead>
               <tbody>
                 <tr v-for="row in displayRows" :key="row.id">
                   <td class="cell-name" :title="row.name">{{ row.name }}</td>
@@ -69,11 +69,8 @@
                   <td><span class="usage-plan" :class="row.plan">{{ row.planLabel }}</span></td>
                   <td><span class="pill" :class="row.statusClass">{{ row.statusText }}</span></td>
                   <td><span class="pill" :class="row.dotModeClass">{{ row.dotMode }}</span><small v-if="row.dotReason" class="dot-detail">{{ row.dotReason }}</small></td>
-                  <td v-for="window in row.dotWindows" :key="window.key" class="dot-cell"><strong>{{ window.cost }}</strong><small v-if="window.detail" class="dot-detail" :title="window.tokens">{{ window.detail }}</small></td>
-                  <td><div class="usage-cell"><div class="mini-bar"><div class="mini-fill" :class="row.fiveHour.barClass" :style="{ width: row.fiveHour.width }"></div></div><span>{{ row.fiveHour.percent }}</span></div></td>
-                  <td :title="row.fiveHour.resetTime">{{ row.fiveHourCountdown }}</td>
-                  <td><div class="usage-cell"><div class="mini-bar"><div class="mini-fill" :class="row.sevenDay.barClass" :style="{ width: row.sevenDay.width }"></div></div><span>{{ row.sevenDay.percent }}</span></div></td>
-                  <td :title="row.sevenDay.resetTime">{{ row.sevenDayCountdown }}</td>
+                  <td class="mode-usage"><div class="mode-window" v-for="(window, index) in row.normalWindows" :key="window.key"><div class="mode-window-heading"><b>{{ window.key }}</b><strong>{{ index === 0 ? row.fiveHour.percent : row.sevenDay.percent }}</strong><small :title="index === 0 ? row.fiveHour.resetTime : row.sevenDay.resetTime">{{ (index === 0 ? row.fiveHour.resetAt : row.sevenDay.resetAt) ? (index === 0 ? row.fiveHourCountdown : row.sevenDayCountdown) + '重置' : '无重置时间' }}</small></div><div class="mini-bar"><div class="mini-fill" :class="index === 0 ? row.fiveHour.barClass : row.sevenDay.barClass" :style="{ width: index === 0 ? row.fiveHour.width : row.sevenDay.width }"></div></div><div class="mode-window-heading"><strong>{{ window.cost }}</strong><small :title="window.tokens">{{ window.detail }}</small></div></div></td>
+                  <td class="mode-usage"><div class="mode-window" v-for="window in row.dotWindows" :key="window.key"><div class="mode-window-heading"><b>{{ window.key }}</b><strong>{{ window.cost }}</strong></div><small class="dot-detail" :title="window.tokens">{{ window.detail }}</small></div></td>
                   <td><span class="scheduler-hint" :class="row.schedulingClass" :title="row.schedulingDetail">{{ row.schedulingLabel }}</span><small v-if="row.expiryLabel" class="scheduling-expiry">{{ row.expiryLabel }}</small></td>
                   <td><span class="account-forecast" :class="row.predictionTone" :title="row.predictionDetail">{{ row.predictionLabel }}</span></td>
                 </tr>
@@ -85,12 +82,9 @@
               <div class="mobile-account-heading"><strong :title="row.name">{{ row.name }}</strong><span class="pill" :class="row.statusClass">{{ row.statusText }}</span></div>
               <div class="mobile-plan"><span class="usage-plan" :class="row.plan">{{ row.planLabel }}</span><button type="button" class="button secondary row-refresh" :disabled="pendingRows.has(row.id)" :aria-busy="pendingRows.has(row.id)" :aria-label="row.name + '：刷新额度'" @click="refreshAccount(row.id)"><RefreshCw :size="14" :class="{ spin: pendingRows.has(row.id) }"/>{{ pendingRows.has(row.id) ? '查询中…' : '刷新额度' }}</button></div>
               <small v-if="rowNotices[row.id]" class="refresh-notice" :class="rowNotices[row.id]?.tone" role="status">{{ rowNotices[row.id]?.text }}</small>
-              <div class="mobile-windows">
-                <div><div class="mobile-window-value"><span>5h 用量</span><strong :class="row.fiveHour.tone">{{ row.fiveHour.percent }}</strong></div><div class="mini-bar"><div class="mini-fill" :class="row.fiveHour.barClass" :style="{ width: row.fiveHour.width }"></div></div><p :title="row.fiveHour.resetTime">{{ row.fiveHourCountdown }}</p></div>
-                <div><div class="mobile-window-value"><span>7d 用量</span><strong :class="row.sevenDay.tone">{{ row.sevenDay.percent }}</strong></div><div class="mini-bar"><div class="mini-fill" :class="row.sevenDay.barClass" :style="{ width: row.sevenDay.width }"></div></div><p :title="row.sevenDay.resetTime">{{ row.sevenDayCountdown }}</p></div>
-              </div>
-              <div class="mobile-scheduling"><span>当前模式</span><div><span class="pill" :class="row.dotModeClass">{{ row.dotMode }}</span><small v-if="row.dotReason" class="dot-detail">{{ row.dotReason }}</small></div></div>
-              <div class="mobile-dot-windows"><div v-for="window in row.dotWindows" :key="window.key" class="dot-cell"><span>{{ window.key }}</span><strong>{{ window.cost }}</strong><small v-if="window.detail" class="dot-detail" :title="window.tokens">{{ window.detail }}</small></div></div>
+              <div class="mobile-scheduling"><span>当前模式</span><div><span class="pill" :class="row.dotModeClass">{{ row.dotMode }}</span><small class="dot-detail">{{ row.dotReason }}</small></div></div>
+              <section class="mobile-mode"><h3>普通模式用量</h3><div class="mode-window" v-for="(window, index) in row.normalWindows" :key="window.key"><div class="mode-window-heading"><b>{{ window.key }}</b><strong>{{ index === 0 ? row.fiveHour.percent : row.sevenDay.percent }}</strong><small :title="index === 0 ? row.fiveHour.resetTime : row.sevenDay.resetTime">{{ (index === 0 ? row.fiveHour.resetAt : row.sevenDay.resetAt) ? (index === 0 ? row.fiveHourCountdown : row.sevenDayCountdown) + '重置' : '无重置时间' }}</small></div><div class="mini-bar"><div class="mini-fill" :class="index === 0 ? row.fiveHour.barClass : row.sevenDay.barClass" :style="{ width: index === 0 ? row.fiveHour.width : row.sevenDay.width }"></div></div><div class="mode-window-heading"><strong>{{ window.cost }}</strong><small :title="window.tokens">{{ window.detail }}</small></div></div></section>
+              <section class="mobile-mode"><h3>Dot 模式用量</h3><div class="mode-window" v-for="window in row.dotWindows" :key="window.key"><div class="mode-window-heading"><b>{{ window.key }}</b><strong>{{ window.cost }}</strong></div><small class="dot-detail" :title="window.tokens">{{ window.detail }}</small></div></section>
               <div class="mobile-scheduling"><span>调度参考</span><div class="mobile-scheduling-detail"><span class="scheduler-hint" :class="row.schedulingClass" :title="row.schedulingDetail">{{ row.schedulingLabel }}</span><small v-if="row.expiryLabel" class="scheduling-expiry">{{ row.expiryLabel }}</small></div></div>
               <div class="mobile-exhaust"><span>7d 预测</span><strong :class="row.predictionTone" :title="row.predictionDetail">{{ row.predictionLabel }}</strong></div>
             </article>
@@ -266,8 +260,8 @@ const dotCounts = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumF
 function dotWindow(key: string, value?: DotUsageWindow) {
   if (!value) return { key, cost: '暂不可用', detail: '', tokens: '' }
   return {
-    key, cost: value.cost_usd > 0 && value.cost_usd < 0.0001 ? '<$0.0001' : dotMoney.format(value.cost_usd),
-    detail: value.requests.toLocaleString('zh-CN') + ' 次 · ' + dotCounts.format(value.input_tokens + value.output_tokens) + ' tokens',
+    key, cost: value.requests === 0 && (value.unclassified_requests ?? 0) > 0 ? '历史待区分' : value.cost_usd > 0 && value.cost_usd < 0.0001 ? '<$0.0001' : dotMoney.format(value.cost_usd),
+    detail: value.requests.toLocaleString('zh-CN') + ' 次 · ' + dotCounts.format(value.total_tokens ?? (value.input_tokens + value.output_tokens)) + ' tokens' + ((value.unclassified_requests ?? 0) > 0 ? ' · 另 ' + value.unclassified_requests + ' 笔历史待区分' : ''),
     tokens: '输入 ' + value.input_tokens.toLocaleString('zh-CN') + ' / 输出 ' + value.output_tokens.toLocaleString('zh-CN') + ' tokens'
   }
 }
@@ -291,7 +285,8 @@ function prepareRow(account: PlusUsageAccountRow) {
     dotMode: account.mode === 'manual_dot' ? '手动 Dot' : account.mode === 'auto_dot' ? '自动 Dot' : account.mode === 'normal' ? '普通' : '模式未知',
     dotModeClass: account.mode === 'auto_dot' ? 'pill-warn' : account.mode === 'manual_dot' ? 'pill-ok' : 'pill-muted',
     dotReason: account.reason === '7d_exhausted' ? '7d 已耗尽' : account.reason === '5h_pool_pressure' ? '全池 5h 高用量' : '',
-    dotWindows: [dotWindow('Dot 5h', account.dot_usage?.five_hour), dotWindow('Dot 7d', account.dot_usage?.seven_day)],
+    normalWindows: [dotWindow('5h', account.dot_usage?.normal?.five_hour), dotWindow('7d', account.dot_usage?.normal?.seven_day)],
+    dotWindows: [dotWindow('5h', account.dot_usage?.five_hour), dotWindow('7d', account.dot_usage?.seven_day)],
     expiryLabel, schedulingSuffix, predictionLabel, predictionTone: accountPredictionTone(account), predictionDetail: accountPredictionDetail(account, predictionLabel)
   }
 }
@@ -583,4 +578,12 @@ onUnmounted(() => {
   .usage-table th:first-child, .usage-table td:first-child { padding-left: 16px; }
   .accounts-panel .section-subheading { flex-wrap: wrap; }
 }
+.mode-usage { min-width: 250px; white-space: normal; }
+.mode-window + .mode-window { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border-color, #334155); }
+.mode-window-heading { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; line-height: 1.65; }
+.mode-window-heading small { color: var(--text-secondary, #94a3b8); font-size: 11px; }
+.mode-window .mini-bar { width: 100%; margin: 4px 0; }
+.mobile-mode { margin-top: 14px; padding: 12px; border: 1px solid var(--border-color, #334155); border-radius: 10px; }
+.mobile-mode h3 { margin: 0 0 10px; font-size: 13px; }
+.mobile-mode .dot-detail { white-space: normal; overflow-wrap: anywhere; }
 </style>

@@ -215,13 +215,21 @@ const OpenAIDotUsageBatchLimit = 200
 
 // OpenAIDotWindowUsage contains locally recorded Dot requests in a rolling window.
 type OpenAIDotWindowUsage struct {
-	Requests     int64   `json:"requests"`
-	InputTokens  int64   `json:"input_tokens"`
-	OutputTokens int64   `json:"output_tokens"`
-	CostUSD      float64 `json:"cost_usd"`
+	TotalTokens          int64   `json:"total_tokens"`
+	UnclassifiedRequests int64   `json:"unclassified_requests"`
+	Requests             int64   `json:"requests"`
+	InputTokens          int64   `json:"input_tokens"`
+	OutputTokens         int64   `json:"output_tokens"`
+	CostUSD              float64 `json:"cost_usd"`
+}
+
+type OpenAIModeUsage struct {
+	FiveHour OpenAIDotWindowUsage `json:"five_hour"`
+	SevenDay OpenAIDotWindowUsage `json:"seven_day"`
 }
 
 type OpenAIDotAccountUsage struct {
+	Normal   *OpenAIModeUsage     `json:"normal,omitempty"`
 	FiveHour OpenAIDotWindowUsage `json:"five_hour"`
 	SevenDay OpenAIDotWindowUsage `json:"seven_day"`
 }
