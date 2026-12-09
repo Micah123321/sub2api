@@ -1,0 +1,39 @@
+{
+  "version": "0.2.27-custom-selected-20261204-dot-20261209",
+  "historical_anchor": "50eb714ff33655f96bb2beaeacfab62e3db06d98",
+  "production_baseline_commit": "a7197bbe1",
+  "dot_source_commit": "211c7c15f545d8fb193c0b36acba5f9dc1df3661",
+  "dot_source_tree": "4be1256f928a87a76fbb66fd24e4b2c9d723dc8b",
+  "source_reconstructed_after_deployment": true,
+  "original_build_revision": "50eb714ff-v0227-selected-dot",
+  "original_source_archive_sha256": "8f01cadcf8af84ae63658e8c9c845bd8c66e60ebaef3bbcaa5c3a4e939876896",
+  "deployed_binary_sha256": "353d20740ce5fd2a259a64763509f04d112f7700622694110100e192dd6ab91e",
+  "production_image": "sha256:ed04ae94659e02773ed4cdeca57b18ae324ac9b16f54266d89f26a511109cc23",
+  "source_projection": {
+    "files": 4757,
+    "byte_identical": 4634,
+    "git_crlf_normalized": 123,
+    "other_differences": 0,
+    "extra_files": 0,
+    "excluded": [
+      "account-batch-tester/** (preserved from historical anchor)",
+      "backend/internal/web/dist/** (generated)"
+    ]
+  },
+  "preserved_sql_files": 305,
+  "dependency_changes": 0,
+  "validation": {
+    "go_packages": 4,
+    "frontend_tests": 95,
+    "typecheck": "passed",
+    "frontend_build": "passed",
+    "browser_viewports": [
+      "1680x1000",
+      "390x844"
+    ],
+    "production_assets_verified": 177,
+    "controller_tests": 7,
+    "real_subscription_inference": false
+  },
+  "full_backup": false
+}

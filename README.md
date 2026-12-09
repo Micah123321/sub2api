@@ -18,6 +18,8 @@ English | [中文](README_CN.md) | [日本語](README_JA.md)
 
 </div>
 
+This branch preserves the custom `v0.2.27` production baseline and adds the Dot cloud channel. See the [Dot guide](docs/openai-dot.md) and [source provenance, build steps, and validation record](docs/releases/20261209-dot.md).
+
 ## ⚠️ Important Notice
 
 Please read the following carefully before using this project:

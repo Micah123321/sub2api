@@ -18,6 +18,8 @@
 
 </div>
 
+本分支包含 `v0.2.27` 生产定制功能与 Dot 云端通道。参见 [Dot 使用说明](docs/openai-dot.md) 和 [版本来源、构建及验证记录](docs/releases/20261209-dot.md)。
+
 
 ## ⚠️ 重要提醒
 
