@@ -573,6 +573,11 @@ func (d dotRPCClient) responses(ctx context.Context, body []byte, owner string) 
 		}
 		if len(p.Tools) > 0 {
 			pre["dynamicTools"] = map[string]any{"values": p.Tools}
+			// Client tools enforce their own sandbox. Cloud's implicit read-only
+			// profile otherwise becomes a misleading restriction on these tools.
+			pre["sandbox"] = "SANDBOX_MODE_DANGER_FULL_ACCESS"
+			pre["approvalPolicy"] = map[string]any{"string": "ASK_FOR_APPROVAL_STRING_NEVER"}
+			pre["developerInstructions"] = p.Instructions + "\nThe registered dynamic tools execute on the connected client, not in the Cloud filesystem. Follow the client-side permissions and approval requirements and the user's requested scope, including any read-only constraint. Cloud sandbox settings do not grant additional client permissions. Use the connected client tools for client files and commands; do not substitute Cloud shell tools."
 		}
 		if p.Tier != "" {
 			pre["serviceTier"] = map[string]any{"string": p.Tier}
@@ -703,7 +708,9 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 	}
 	fail := func(message string, statuses ...int) {
 		status := http.StatusServiceUnavailable
-		if len(statuses) > 0 { status = statuses[0] }
+		if len(statuses) > 0 {
+			status = statuses[0]
+		}
 		r := response("failed")
 		r["error"] = map[string]any{"code": "dot_upstream_error", "message": message, "status_code": status}
 		emit("response.failed", map[string]any{"response": r})
@@ -806,8 +813,10 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 			env := event.data
 			if (env.Get("error").Exists() && env.Get("error").Type != gjson.Null) || (env.Get("code").Exists() && env.Get("code").String() != "0" && env.Get("code").String() != "OK") {
 				code := env.Get("error.code")
-			if !code.Exists() { code = env.Get("code") }
-			fail("Dot stream returned an RPC error", dotGRPCStatus(code))
+				if !code.Exists() {
+					code = env.Get("code")
+				}
+				fail("Dot stream returned an RPC error", dotGRPCStatus(code))
 				return
 			}
 			if tc := env.Get("result.serverRequest.itemToolCall"); tc.Exists() {
@@ -965,8 +974,10 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 					status := p.Get("turn.status").String()
 					if p.Get("turn.error").Exists() && p.Get("turn.error").Type != gjson.Null || status != "TURN_STATUS_COMPLETED" && status != "completed" {
 						statusCode := http.StatusServiceUnavailable
-					if code := p.Get("turn.error.code"); code.Exists() { statusCode = dotGRPCStatus(code) }
-					fail("Dot turn did not complete successfully", statusCode)
+						if code := p.Get("turn.error.code"); code.Exists() {
+							statusCode = dotGRPCStatus(code)
+						}
+						fail("Dot turn did not complete successfully", statusCode)
 						return
 					}
 					completed = finish()
