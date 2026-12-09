@@ -127,7 +127,7 @@ func (s *AccountUsageService) getOpenAIDotUsage(ctx context.Context, account *Ac
 	now := time.Now()
 	key := fmt.Sprintf("%d:%s", account.ID, account.GetChatGPTAccountID())
 	wrap := func(info *OpenAIDotUsageInfo) *UsageInfo {
-		return &UsageInfo{Source: "active", UpdatedAt: &now, Dot: info}
+		return &UsageInfo{Source: "active", UpdatedAt: &now, Dot: s.dotUsageWithWindowStats(ctx, account.ID, info, now)}
 	}
 	if s.cache != nil && !force {
 		if value, ok := s.cache.dotCache.Load(key); ok {
@@ -166,4 +166,104 @@ func (s *AccountUsageService) getOpenAIDotUsage(ctx context.Context, account *Ac
 		value, _, _ = s.cache.dotFlight.Do(key, fetch)
 	}
 	return wrap(value.(*OpenAIDotUsageInfo))
+}
+
+// Quota observations are shared by the cache. Attach fresh local account totals
+// to a copy so concurrent readers never mutate an observation or freeze totals.
+func (s *AccountUsageService) dotUsageWithWindowStats(ctx context.Context, accountID int64, info *OpenAIDotUsageInfo, now time.Time) *OpenAIDotUsageInfo {
+	if info == nil || s.usageLogRepo == nil {
+		return info
+	}
+	result := *info
+	result.Limits = append([]OpenAIDotLimit(nil), info.Limits...)
+	totals := make(map[time.Time]*WindowStats)
+	attach := func(progress *UsageProgress, minutes int64) *UsageProgress {
+		if progress == nil {
+			return nil
+		}
+		copy := *progress
+		copy.WindowStats = nil
+		if minutes <= 0 || minutes > math.MaxInt64/int64(time.Minute) {
+			return &copy
+		}
+		duration := time.Duration(minutes) * time.Minute
+		start := codexWindowStatsStart(progress, duration, now)
+		if start.After(now) {
+			start = now.Add(-duration)
+		}
+		stats, cached := totals[start]
+		if !cached {
+			observed, err := s.usageLogRepo.GetAccountWindowStats(ctx, accountID, start)
+			if err == nil {
+				stats = windowStatsFromAccountStats(observed)
+			}
+			totals[start] = stats
+		}
+		copy.WindowStats = stats
+		return &copy
+	}
+	for i := range result.Limits {
+		limit := &result.Limits[i]
+		limit.Primary = attach(limit.Primary, limit.PrimaryWindowMinutes)
+		limit.Secondary = attach(limit.Secondary, limit.SecondaryWindowMinutes)
+	}
+	return &result
+}
+
+// OpenAIDotUsageBatchLimit bounds both API batches and repository queries.
+const OpenAIDotUsageBatchLimit = 200
+
+// OpenAIDotWindowUsage contains locally recorded Dot requests in a rolling window.
+type OpenAIDotWindowUsage struct {
+	Requests     int64   `json:"requests"`
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	CostUSD      float64 `json:"cost_usd"`
+}
+
+type OpenAIDotAccountUsage struct {
+	FiveHour OpenAIDotWindowUsage `json:"five_hour"`
+	SevenDay OpenAIDotWindowUsage `json:"seven_day"`
+}
+
+// Keep this optional capability separate from the shared UsageLogRepository.
+type openAIDotWindowUsageReader interface {
+	GetOpenAIDotWindowUsage(context.Context, []int64, time.Time) (map[int64]OpenAIDotAccountUsage, error)
+}
+
+// GetOpenAIDotUsageBatch uses persisted endpoints, never the account's current mode.
+// Only versions that record /grpc contribute; older history cannot be reconstructed.
+func (s *AccountUsageService) GetOpenAIDotUsageBatch(ctx context.Context, accountIDs []int64) (map[int64]OpenAIDotAccountUsage, error) {
+	if len(accountIDs) > OpenAIDotUsageBatchLimit {
+		return nil, fmt.Errorf("Dot usage batch exceeds %d account IDs", OpenAIDotUsageBatchLimit)
+	}
+	result := make(map[int64]OpenAIDotAccountUsage, len(accountIDs))
+	ids := make([]int64, 0, len(accountIDs))
+	for _, id := range accountIDs {
+		if id <= 0 {
+			return nil, fmt.Errorf("Dot usage account IDs must be positive")
+		}
+		if _, exists := result[id]; !exists {
+			ids = append(ids, id)
+			result[id] = OpenAIDotAccountUsage{}
+		}
+	}
+	if len(ids) == 0 {
+		return result, nil
+	}
+	if s == nil {
+		return nil, fmt.Errorf("Dot usage repository is unavailable")
+	}
+	reader, ok := s.usageLogRepo.(openAIDotWindowUsageReader)
+	if !ok {
+		return nil, fmt.Errorf("Dot usage repository is unavailable")
+	}
+	usage, err := reader.GetOpenAIDotWindowUsage(ctx, ids, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("get Dot window usage: %w", err)
+	}
+	for _, id := range ids {
+		result[id] = usage[id]
+	}
+	return result, nil
 }

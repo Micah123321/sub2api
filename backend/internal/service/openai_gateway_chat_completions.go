@@ -410,6 +410,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.ProxyID != nil && account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
+	if account.IsOpenAIDotEnabled() {
+		SetActualOpenAIUpstreamEndpoint(c, openAIDotUpstreamEndpoint)
+	}
 	resp, err := s.doOpenAIUpstreamRequest(upstreamReq, proxyURL, account, c)
 	if err != nil {
 		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)

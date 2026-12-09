@@ -1103,6 +1103,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 
 		// Send request
 		upstreamStart := time.Now()
+		if account.IsOpenAIDotEnabled() {
+			SetActualOpenAIUpstreamEndpoint(c, openAIDotUpstreamEndpoint)
+		}
 		resp, err := s.doOpenAIUpstreamRequest(upstreamReq, proxyURL, account, c)
 		SetOpsLatencyMs(c, OpsUpstreamLatencyMsKey, time.Since(upstreamStart).Milliseconds())
 		if headerGuard != nil && headerGuard.stopHeaderWait() {

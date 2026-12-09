@@ -1,11 +1,11 @@
 import type { PlusUsageAlert, PlusUsageAlertStatus, PlusUsageTestEmailResult } from '../shared/plus-usage-alerts.js'
 import { PLUS_USAGE_ALERT_COOLDOWN_MS, PLUS_USAGE_ALERT_THRESHOLD } from '../shared/plus-usage-alerts.js'
-import { currentCodexUsage } from './account-inspection.js'
+import { currentCodexUsage, usagePanelPlan } from './account-inspection.js'
 import { aggregatePlusUsage } from './plus-usage-aggregation.js'
 import { z } from 'zod'
 import { config } from './config.js'
 import { AGENT_PORTAL_ADMIN_SESSION_HASH, audit, db, getAgentPortalAdminAuthStatus, updateSessionUser } from './database.js'
-import { listPlusOauthAccounts } from './plus-usage-monitor.js'
+import { listUsageOauthAccounts } from './plus-usage-monitor.js'
 import { upstream, UpstreamError } from './upstream.js'
 
 db.exec(`CREATE TABLE IF NOT EXISTS plus_usage_pool_alerts (
@@ -100,13 +100,13 @@ async function checkUsage(): Promise<PlusUsageAlertStatus> {
     if (user.role !== 'admin' || user.status !== 'active') throw new UpstreamError('Admin authorization required', 403, 'ADMIN_REQUIRED')
     updateSessionUser(hash, user)
     if (!user.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(user.email)) throw new UpstreamError('Admin email missing', 503, 'ADMIN_EMAIL_REQUIRED')
-    const accounts = await listPlusOauthAccounts(hash)
+    const accounts = await listUsageOauthAccounts(hash)
     state.scanned_count = accounts.length
     const now = Date.now()
     const summary = aggregatePlusUsage(accounts.map(account => {
       const { used5h, used7d } = currentCodexUsage(account, now)
-      return { used_5h_percent: used5h, used_7d_percent: used7d }
-    }))
+      return { plan_type: usagePanelPlan(account)!, used_5h_percent: used5h, used_7d_percent: used7d }
+    }), true)
     const alerts: PlusUsageAlert[] = []
     for (const usage of [summary.fiveHour, summary.sevenDay]) {
       if (usage.used_percent === null || !Number.isFinite(usage.used_percent) || usage.used_percent < PLUS_USAGE_ALERT_THRESHOLD) continue

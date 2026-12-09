@@ -220,7 +220,28 @@ async function testAccount(sessionHash: string, accountId: number, signal?: Abor
   } catch (error) { throw normalizeNetworkError(error, signal) } finally { timeout.cleanup() }
 }
 
+async function dotFallbackSettings(sessionHash: string): Promise<{ enabled: boolean | null }> {
+  const data = await upstreamRequest<Record<string, unknown>>('/admin/settings', { authSessionHash: sessionHash })
+  const enabled = data?.openai_dot_fallback_enabled
+  return { enabled: typeof enabled === 'boolean' ? enabled : null }
+}
+
 export const upstream = {
+  dotFallbackSettings,
+  setDotFallback: async (sessionHash: string, enabled: boolean) => {
+    // Older settings handlers may interpret a partial update as a full replacement.
+    const current = await dotFallbackSettings(sessionHash)
+    if (current.enabled === null) throw new UpstreamError('当前后端未提供 Dot 设置', 503, 'DOT_SETTINGS_UNAVAILABLE')
+    if (current.enabled === enabled) return current
+    await upstreamRequest('/admin/settings', { method: 'PUT', authSessionHash: sessionHash, retryAuth: false, body: { openai_dot_fallback_enabled: enabled } })
+    const saved = await dotFallbackSettings(sessionHash)
+    if (saved.enabled !== enabled) throw new UpstreamError('后端未确认 Dot 自动兜底设置', 502, 'DOT_SETTINGS_UNCONFIRMED')
+    return saved
+  },
+  accountDotUsage: (sessionHash: string, accountIds: number[], signal: AbortSignal) =>
+    upstreamRequest<{ accounts: Record<string, unknown>; history_complete: boolean }>('/admin/accounts/dot-usage', {
+      method: 'POST', authSessionHash: sessionHash, body: { account_ids: accountIds }, signal
+    }),
   plusUsageSchedulerStatus: async (sessionHash: string): Promise<{ enabled: boolean | null }> => {
     const settings = await upstreamRequest<Record<string, unknown>>('/admin/settings', { authSessionHash: sessionHash })
     const enabled = settings.openai_plus_usage_scheduler_enabled

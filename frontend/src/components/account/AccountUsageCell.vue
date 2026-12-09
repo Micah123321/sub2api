@@ -951,7 +951,7 @@ const openAISevenDayEstimatedTotalCost = computed(() => {
 })
 
 const isDotAccount = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth' &&
-  props.account.parent_account_id == null && props.account.extra?.openai_dot_enabled === true &&
+  props.account.parent_account_id == null && (props.account.extra?.openai_dot_enabled === true || props.account.extra?.openai_dot_fallback_active === true) &&
   !['personalaccesstoken', 'agentidentity'].includes(String(props.account.credentials?.auth_mode || props.account.credentials?.openai_auth_mode || '').trim().toLowerCase().replace(/[\s_-]+/g, '')))
 const openAIUsageRefreshKey = computed(() => buildOpenAIUsageRefreshKey(props.account))
 

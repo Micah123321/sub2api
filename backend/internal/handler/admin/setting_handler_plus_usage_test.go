@@ -72,7 +72,7 @@ func TestPlusUsagePayloadValidation(t *testing.T) {
 		{"negative usage", "used_units", -1}, {"zero usage inconsistent", "used_units", 0},
 		{"usage mismatch", "used_units", 191}, {"zero capacity", "capacity_units", 0},
 		{"negative capacity", "capacity_units", -200}, {"capacity mismatch", "capacity_units", 201},
-		{"fractional capacity", "capacity_units", 200.0000001},
+		{"excessive capacity", "capacity_units", 1001},
 		{"legacy account ID", "account_id", 1}, {"legacy account name", "account_name", "account"},
 		{"legacy reset", "reset_at", nil}, {"account email", "account_email", "account@example.test"},
 		{"recipient override", "email", "other@example.test"}, {"body override", "body", "<script>custom</script>"},
@@ -151,12 +151,37 @@ func TestPlusUsagePayloadValidation(t *testing.T) {
 	assertInvalid(t, string(body))
 }
 
+func TestPlusUsageWeightedCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		window   string
+		count    int
+		capacity float64
+		valid    bool
+	}{
+		{"5h", 1, 100 * (70.0 / 15.0), true},
+		{"5h", 3, 100 + 2*100*(70.0/15.0), true},
+		{"7d", 1, 500, true},
+		{"7d", 3, 1100, true},
+		{"5h", 1, 500, false},
+		{"7d", 1, 501, false},
+		{"7d", 2, 199, false},
+	} {
+		body := fmt.Sprintf(`{"scope":"pool","alerts":[{"window":%q,"used_percent":96,"account_count":%d,"used_units":%.15g,"capacity_units":%.15g}]}`, tc.window, tc.count, tc.capacity*0.96, tc.capacity)
+		_, err := decodePlusUsageAlerts(strings.NewReader(body))
+		if tc.valid {
+			require.NoError(t, err, body)
+		} else {
+			require.Error(t, err, body)
+		}
+	}
+}
+
 func TestPlusUsageRenderPoolSummary(t *testing.T) {
 	req, err := decodePlusUsageAlerts(strings.NewReader(plusUsageValidBothPayload))
 	require.NoError(t, err)
 	body := renderPlusUsageAlerts(req.Alerts)
 	for _, want := range []string{
-		"Plus号池用量告警", "整体百分比", "计入账号数", "已用 / 总容量（单位）", "剩余单位",
+		"Plus / Team号池用量告警", "整体百分比", "计入账号数", "已用 / 总容量（单位）", "剩余单位",
 		"5h 平均用量排除 7d 用量已达到或超过 100% 的账号", "7d 整体利用率按号池统计",
 		"<tr><td>5h平均用量</td><td>95.125%</td><td>2</td><td>190.25 / 200</td><td>9.75</td></tr>",
 		"<tr><td>7d整体利用率</td><td>101%</td><td>4</td><td>404 / 400</td><td>0</td></tr>",
@@ -298,7 +323,7 @@ func startPlusUsageSMTP(t *testing.T, finalReply string, acknowledge <-chan stru
 		if err != nil {
 			return
 		}
-		defer func() { _ = conn.Close() }()
+		defer conn.Close()
 		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		protocol := textproto.NewConn(conn)
 		if protocol.PrintfLine("220 localhost ESMTP") != nil {
@@ -347,10 +372,7 @@ func startPlusUsageSMTP(t *testing.T, finalReply string, acknowledge <-chan stru
 		}
 	}()
 	t.Cleanup(func() { _ = listener.Close(); <-done })
-	addr, ok := listener.Addr().(*net.TCPAddr)
-	require.True(t, ok)
-	require.NotNil(t, addr)
-	return addr.Port, messages
+	return listener.Addr().(*net.TCPAddr).Port, messages
 }
 
 func TestPlusUsageSMTPConfirmationAndRedactedFailure(t *testing.T) {
@@ -382,7 +404,7 @@ func TestPlusUsageSMTPConfirmationAndRedactedFailure(t *testing.T) {
 				require.NoError(t, err)
 				subject, err := new(mime.WordDecoder).DecodeHeader(parsed.Header.Get("Subject"))
 				require.NoError(t, err)
-				require.Equal(t, "Plus号池用量告警", subject)
+				require.Equal(t, "Plus / Team号池用量告警", subject)
 				recipients, err := parsed.Header.AddressList("To")
 				require.NoError(t, err)
 				require.Len(t, recipients, 1)

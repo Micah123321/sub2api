@@ -1,4 +1,4 @@
-import type { Account, PlusUsageAccountRow, PlusUsagePanel, PlusUsageRefreshResult, PlusUsageTrendPoint } from '../shared/types.js'
+import type { Account, AccountDotUsage, DotFallbackReason, DotMode, DotUsageWindow, PlusUsageAccountRow, PlusUsagePanel, PlusUsageRefreshResult, PlusUsageTrendPoint } from '../shared/types.js'
 import { currentCodexUsage, isUsagePanelAccount, usagePanelPlan } from './account-inspection.js'
 import { USAGE_PLANS, type UsagePlan } from '../shared/usage-plans.js'
 import { config } from './config.js'
@@ -126,7 +126,54 @@ function resetBuckets(resetAt: number | null): 'lt24h' | '24to48h' | 'gt48h' | '
   return 'gt48h'
 }
 
-export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?: boolean; sessionHash?: string } = {}): Promise<PlusUsagePanel> {
+export function accountDotMode(account: Account): { mode: DotMode; reason: DotFallbackReason | null } {
+  const normalize = (v: unknown) => typeof v === 'string' ? v.trim().toLowerCase() : ''
+  const auth = normalize(account.credentials?.auth_mode)
+  const legacy = normalize(account.credentials?.openai_auth_mode)
+  const pat = (v: string) => v === 'personalaccesstoken' || v === 'personal_access_token'
+  if (account.platform === 'openai' && account.type === 'oauth' && account.parent_account_id == null &&
+      auth !== 'agentidentity' && !pat(auth) && !pat(legacy)) {
+    if (account.extra?.openai_dot_enabled === true) return { mode: 'manual_dot', reason: null }
+    if (account.extra?.openai_dot_fallback_active === true) {
+      const reason = account.extra.openai_dot_fallback_reason
+      return { mode: 'auto_dot', reason: reason === '7d_exhausted' || reason === '5h_pool_pressure' ? reason : null }
+    }
+  }
+  return { mode: 'normal', reason: null }
+}
+
+function readDotWindow(value: unknown): DotUsageWindow | null {
+  if (!value || typeof value !== 'object') return null
+  const { requests, input_tokens, output_tokens, cost_usd } = value as Partial<DotUsageWindow>
+  const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+  if (!count(requests) || !count(input_tokens) || !count(output_tokens) || typeof cost_usd !== 'number' || !Number.isFinite(cost_usd) || cost_usd < 0) return null
+  return { requests, input_tokens, output_tokens, cost_usd }
+}
+
+export async function loadDotUsage(sessionHash: string, ids: number[]): Promise<Map<number, AccountDotUsage>> {
+  const usage = new Map<number, AccountDotUsage>()
+  // Bound optional enrichment across all batches, not per request or per account.
+  const signal = AbortSignal.timeout(5000)
+  for (let offset = 0; offset < ids.length && !signal.aborted; offset += 200) {
+    const batch = ids.slice(offset, offset + 200)
+    try {
+      const result = await upstream.accountDotUsage(sessionHash, batch, signal)
+      for (const id of batch) {
+        const entry = result?.accounts?.[id]
+        if (!entry || typeof entry !== 'object') continue
+        const windows = entry as Partial<Record<keyof AccountDotUsage, unknown>>
+        const five_hour = readDotWindow(windows.five_hour), seven_day = readDotWindow(windows.seven_day)
+        if (five_hour && seven_day) usage.set(id, { five_hour, seven_day })
+      }
+    } catch (error) {
+      // A missing endpoint or invalid session affects every remaining batch.
+      if (error instanceof UpstreamError && [401, 403, 404, 405, 429].includes(error.status)) break
+    }
+  }
+  return usage
+}
+
+export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?: boolean; includeDotUsage?: boolean; sessionHash?: string } = {}): Promise<PlusUsagePanel> {
   const sessionHash = options.sessionHash ?? await assertPortalAdminAuth()
   const plans: UsagePlan[] = options.includeTeam === false ? ['plus'] : USAGE_PLANS
   const accounts = (await listUsageOauthAccounts(sessionHash)).filter(account => plans.includes(usagePanelPlan(account)!))
@@ -135,6 +182,7 @@ export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?
   const trendSince = new Date(Date.now() - TREND_WINDOW_HOURS * 3_600_000).toISOString()
   const history = listPlusUsageSnapshotsSince(trendSince, plans)
 
+  const dotUsage = options.includeDotUsage ? await loadDotUsage(sessionHash, accounts.map(account => account.id)) : undefined
   const now = Date.now()
   const schedulingHints = plusUsageSchedulingHints(accounts, now)
   const rows: PlusUsageAccountRow[] = accounts.map((account) => {
@@ -154,7 +202,8 @@ export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?
       predicted_exhaustion_at: cycle.exhausted_at,
       burn_rate_per_hour: cycle.rate_percent_per_hour,
       prediction_state: cycle.state,
-      scheduling: schedulingHints.get(account.id)
+      scheduling: schedulingHints.get(account.id),
+      ...(dotUsage && { ...accountDotMode(account), dot_usage: dotUsage.get(account.id) ?? null })
     }
   })
 

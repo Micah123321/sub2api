@@ -518,7 +518,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		return
 	}
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
-	dotContinuation, err := service.ResolveOpenAIDotContinuation(apiKey.ID, service.OpenAIDotProtocolResponses, body)
+	dotContinuation, err := service.ResolveOpenAIDotContinuationContext(c.Request.Context(), apiKey.ID, service.OpenAIDotProtocolResponses, body)
 	if h.handleOpenAIDotRoutingError(c, err, false, streamStarted) {
 		return
 	}
@@ -1257,7 +1257,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		h.anthropicErrorResponse(c, http.StatusBadRequest, "invalid_request_error", "Model is not supported by this OpenAI-compatible endpoint for composite groups")
 		return
 	}
-	dotContinuation, err := service.ResolveOpenAIDotContinuation(apiKey.ID, service.OpenAIDotProtocolMessages, body)
+	dotContinuation, err := service.ResolveOpenAIDotContinuationContext(c.Request.Context(), apiKey.ID, service.OpenAIDotProtocolMessages, body)
 	if h.handleOpenAIDotRoutingError(c, err, true, streamStarted) {
 		return
 	}

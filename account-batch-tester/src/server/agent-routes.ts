@@ -208,10 +208,24 @@ export async function registerAgentRoutes(app: FastifyInstance): Promise<void> {
     return upstream.plusUsageSchedulerStatus(currentSession(request)!.idHash)
   })
 
+  app.get('/api/agent-admin/dot-fallback-settings', { preHandler: requireAdmin }, async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store')
+    return upstream.dotFallbackSettings(currentSession(request)!.idHash)
+  })
+
+  app.put('/api/agent-admin/dot-fallback-settings', { preHandler: requireAdmin }, async (request, reply) => {
+    reply.header('Cache-Control', 'private, no-store')
+    const { enabled } = z.object({ enabled: z.boolean() }).strict().parse(request.body)
+    const session = currentSession(request)!
+    const result = await upstream.setDotFallback(session.idHash, enabled)
+    audit(session.user.id, enabled ? 'plus.dot_fallback.enable' : 'plus.dot_fallback.disable')
+    return result
+  })
+
   app.get('/api/agent-admin/plus-usage-panel', { preHandler: requireAdmin }, async (request, reply) => {
     reply.header('Cache-Control', 'private, no-store')
     const force = (request.query as Record<string, unknown>).force === 'true'
-    return getPlusUsagePanel({ force, sessionHash: currentSession(request)!.idHash })
+    return getPlusUsagePanel({ force, includeDotUsage: true, sessionHash: currentSession(request)!.idHash })
   })
 
   app.post('/api/agent-admin/plus-usage/accounts/:id/refresh', {

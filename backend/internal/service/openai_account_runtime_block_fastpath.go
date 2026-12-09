@@ -414,6 +414,9 @@ func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) b
 	if s == nil || !isOpenAIAccount(account) {
 		return false
 	}
+	if s.isDotQuotaSchedulingBlocked(account) {
+		return true
+	}
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
 	mu.Lock()
 	defer mu.Unlock()
@@ -428,6 +431,9 @@ func (s *OpenAIGatewayService) isOpenAIAccountRuntimeBlocked(account *Account) b
 		return false
 	}
 	if time.Now().Before(cooldownUntil) {
+		if account.ignoresDotFallbackNormalRateLimit() && cooldownUntil.Equal(*account.RateLimitResetAt) {
+			return false
+		}
 		return true
 	}
 	s.openaiAccountRuntimeBlockUntil.Delete(account.ID)
@@ -507,7 +513,7 @@ func accountPersistedSchedulingCooldownActive(account *Account) bool {
 	if account.TempUnschedulableUntil != nil && now.Before(*account.TempUnschedulableUntil) {
 		return true
 	}
-	if account.RateLimitResetAt != nil && now.Before(*account.RateLimitResetAt) {
+	if account.RateLimitResetAt != nil && now.Before(*account.RateLimitResetAt) && !account.ignoresDotFallbackNormalRateLimit() {
 		return true
 	}
 	if account.OverloadUntil != nil && now.Before(*account.OverloadUntil) {
@@ -578,6 +584,9 @@ func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockIfUnchanged(account
 func (s *OpenAIGatewayService) isOpenAIAccountRequestRuntimeBlocked(account *Account, requestedModel string) bool {
 	if s == nil {
 		return false
+	}
+	if s.isDotQuotaSchedulingBlocked(account) {
+		return true
 	}
 	snapshot := s.peekOpenAIAccountRuntimeBlock(account)
 	if snapshot.blocked {

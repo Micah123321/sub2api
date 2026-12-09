@@ -18,7 +18,7 @@ import (
 )
 
 const (
-	plusUsageAlertSubject = "Plus号池用量告警"
+	plusUsageAlertSubject = "Plus / Team号池用量告警"
 	plusUsageAlertMaxBody = 256 << 10
 )
 
@@ -141,8 +141,14 @@ func decodePlusUsageAlerts(body io.Reader) (sendPlusUsageAlertsRequest, error) {
 		if math.IsNaN(percent) || math.IsInf(percent, 0) || percent < 95 {
 			return req, fmt.Errorf("used_percent must be finite and at least 95")
 		}
+		// Match the panel weights: Plus 100 units, Team/Business 70/15 for 5h and 5 for 7d.
+		minCapacity := float64(*alert.AccountCount) * 100
+		maxCapacity := minCapacity * 5
+		if alert.Window == "5h" {
+			maxCapacity = minCapacity * (70.0 / 15.0)
+		}
 		if math.IsNaN(used) || math.IsInf(used, 0) || used < 0 ||
-			math.IsNaN(capacity) || math.IsInf(capacity, 0) || capacity != float64(*alert.AccountCount)*100 {
+			math.IsNaN(capacity) || math.IsInf(capacity, 0) || capacity < minCapacity || capacity > maxCapacity*(1+1e-12) {
 			return req, fmt.Errorf("invalid pool usage or capacity units")
 		}
 		expectedPercent := used / capacity * 100
@@ -160,7 +166,7 @@ func decodePlusUsageAlerts(body io.Reader) (sendPlusUsageAlertsRequest, error) {
 
 func renderPlusUsageAlerts(alerts []plusUsageAlert) string {
 	var body strings.Builder
-	_, _ = body.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"></head><body><h2>Plus号池用量告警</h2><p>以下号池用量已达到或超过 95%。5h 平均用量排除 7d 用量已达到或超过 100% 的账号；7d 整体利用率按号池统计。</p><table><thead><tr><th>统计口径</th><th>整体百分比</th><th>计入账号数</th><th>已用 / 总容量（单位）</th><th>剩余单位</th></tr></thead><tbody>`)
+	body.WriteString(`<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"></head><body><h2>Plus / Team号池用量告警</h2><p>以下 Plus、Team、Business 混合号池用量已达到或超过 95%，按套餐容量加权统计（Plus 每账号 100 单位，Team/Business 每账号 5h 为 100 × 70/15 单位、7d 为 500 单位）。5h 平均用量排除 7d 用量已达到或超过 100% 的账号；7d 整体利用率按号池统计。</p><table><thead><tr><th>统计口径</th><th>整体百分比</th><th>计入账号数</th><th>已用 / 总容量（单位）</th><th>剩余单位</th></tr></thead><tbody>`)
 	for _, alert := range alerts {
 		window := "5h平均用量"
 		if alert.Window == "7d" {
@@ -172,6 +178,6 @@ func renderPlusUsageAlerts(alerts []plusUsageAlert) string {
 			strconv.FormatFloat(alert.CapacityUnits, 'f', -1, 64),
 			strconv.FormatFloat(math.Max(0, alert.CapacityUnits-alert.UsedUnits), 'f', -1, 64))
 	}
-	_, _ = body.WriteString("</tbody></table><p>此邮件由系统自动发送。</p></body></html>")
+	body.WriteString("</tbody></table><p>此邮件由系统自动发送。</p></body></html>")
 	return body.String()
 }

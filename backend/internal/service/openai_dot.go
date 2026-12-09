@@ -31,7 +31,7 @@ func (a *Account) IsOpenAIDotEnabled() bool {
 		return false
 	}
 	enabled, _ := a.Extra["openai_dot_enabled"].(bool)
-	return enabled
+	return enabled || a.IsOpenAIDotFallbackActive()
 }
 
 type dotRPCClient struct {
@@ -139,6 +139,7 @@ type dotSession struct {
 	Expires                            time.Time
 	Busy                               bool
 	Reserved                           bool
+	AutoFallback                       bool
 }
 
 var dotSessions = struct {
@@ -566,7 +567,7 @@ func (d dotRPCClient) responses(ctx context.Context, body []byte, owner string) 
 		if err := dotReserve(); err != nil {
 			return nil, err
 		}
-		state = &dotSession{Owner: owner, Model: p.Model, Config: p.Config, Tools: p.Aliases, Pending: map[string]string{}, Answered: map[string]bool{}, Busy: true, Reserved: true, Expires: time.Now().Add(time.Hour)}
+		state = &dotSession{AutoFallback: d.account.IsOpenAIDotFallbackActive(), Owner: owner, Model: p.Model, Config: p.Config, Tools: p.Aliases, Pending: map[string]string{}, Answered: map[string]bool{}, Busy: true, Reserved: true, Expires: time.Now().Add(time.Hour)}
 		pre := map[string]any{"ephemeral": true, "threadSource": "aeon_child", "model": p.Model, "deferredEnvironment": true, "enableTokenUsageProjection": true, "config": map[string]any{"features": map[string]any{"flags": map[string]any{"apps": false}}}}
 		if p.Instructions != "" {
 			pre["developerInstructions"] = p.Instructions
@@ -677,13 +678,19 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 	defer cancel()
 	defer body.Close()
 	defer w.Close()
-	defer dotRelease(state)
-	completed, parked := false, false
+	handedOff := false
+	publication := dotBeginPublication(state.Owner, id)
+	defer publication.finish()
 	defer func() {
-		if !completed && !parked {
+		if !handedOff {
+			dotRelease(state)
+		}
+	}()
+	defer func() {
+		if !handedOff {
 			dotDrop(state)
 		}
-		if !completed && !parked && state.Turn != "" {
+		if !handedOff && state.Turn != "" {
 			cleanup, stop := context.WithTimeout(context.Background(), 3*time.Second)
 			defer stop()
 			_, _ = d.unary(cleanup, dotThreadService+"InterruptTurn", map[string]any{"threadId": state.Thread, "turnId": state.Turn})
@@ -780,11 +787,19 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 			fail(err.Error(), http.StatusBadRequest)
 			return false
 		}
-		for i, item := range outputs {
+		for _, item := range outputs {
 			item["status"] = "completed"
+		}
+		terminal := response("completed")
+		// Transfer session ownership before publishing terminal events. The old
+		// stream must never release or drop a subsequent request's checkout.
+		handedOff = true
+		dotRelease(state)
+		publication.finish()
+		for i, item := range outputs {
 			emit("response.output_item.done", map[string]any{"output_index": i, "item": item})
 		}
-		if !emit("response.completed", map[string]any{"response": response("completed")}) {
+		if !emit("response.completed", map[string]any{"response": terminal}) {
 			return false
 		}
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
@@ -795,12 +810,12 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 		case <-ctx.Done():
 			return
 		case <-settled:
-			parked = finish()
+			finish()
 			return
 		case event, ok := <-scan:
 			if !ok {
 				if len(state.Pending) > 0 {
-					parked = finish()
+					finish()
 				} else {
 					fail("Dot stream ended before turn completion")
 				}
@@ -842,6 +857,7 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 				seenRequests[reqID] = true
 				sawProgress = true
 				callID := "call_dot_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+				publication.add(callID)
 				args := p.Get("arguments")
 				argText := args.Raw
 				if args.Type == gjson.String {
@@ -980,7 +996,7 @@ func (d dotRPCClient) pump(ctx context.Context, cancel context.CancelFunc, body 
 						fail("Dot turn did not complete successfully", statusCode)
 						return
 					}
-					completed = finish()
+					finish()
 					return
 				}
 			}

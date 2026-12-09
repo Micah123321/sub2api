@@ -259,7 +259,20 @@ export interface PlusUsageRefreshResult {
   rate_limit_cleared: boolean
 }
 
+export interface DotUsageWindow {
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  cost_usd: number
+}
+export interface AccountDotUsage { five_hour: DotUsageWindow; seven_day: DotUsageWindow }
+export type DotMode = 'normal' | 'manual_dot' | 'auto_dot'
+export type DotFallbackReason = '7d_exhausted' | '5h_pool_pressure'
+
 export interface PlusUsageAccountRow {
+  mode?: DotMode
+  reason?: DotFallbackReason | null
+  dot_usage?: AccountDotUsage | null
   plan_type?: UsagePlan
   account_id: number
   account_name: string

@@ -33,6 +33,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	ClearActualOpenAIUpstreamEndpoint(c)
 	// 工具 Schema 清洗必须先于所有分流：下游每条路径（原生 Anthropic 直通、
 	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
 	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
@@ -44,7 +45,6 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 	rememberOpenCodeInboundBody(c, body)
 	beginUpstreamResponseModelObservation(c)
-	ClearActualOpenAIUpstreamEndpoint(c)
 	// Web Search 模拟：Chat Completions 转换会丢掉 web_search 工具，纯 web_search
 	// 请求在此直接调用搜索 API 构造 Anthropic 响应，不访问上游。
 	if groupID := getOpenAIGroupIDFromContext(c); shouldEmulateWebSearchFor(ctx, s.settingService, s.channelService, account, &groupID, body) {
@@ -445,6 +445,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			if err != nil {
 				return nil, fmt.Errorf("build grok retry request: %w", err)
 			}
+		}
+		if account.IsOpenAIDotEnabled() {
+			SetActualOpenAIUpstreamEndpoint(c, openAIDotUpstreamEndpoint)
 		}
 		resp, err = s.doOpenAIUpstreamRequest(upstreamReq, proxyURL, account, c)
 		if err != nil {

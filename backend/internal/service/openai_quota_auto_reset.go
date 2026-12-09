@@ -226,24 +226,32 @@ func (s *OpenAIQuotaAutoResetService) scanEnabledAccounts(ctx context.Context) {
 		defer release()
 	}
 	plusEnabled := s.plusSchedulerEnabled(ctx)
+	fallbackEnabled, fallbackErr := s.dotFallbackEnabled(ctx)
+	var allAccounts []Account
 	var candidates []Account
 	for page := 1; ; page++ {
 		accounts, pageInfo, err := s.accountRepo.ListWithFilters(ctx, pagination.PaginationParams{
 			Page: page, PageSize: openAIAutoResetBatchSize,
-		}, PlatformOpenAI, AccountTypeOAuth, StatusActive, "", 0, "")
+		}, PlatformOpenAI, AccountTypeOAuth, "", "", 0, "")
 		if err != nil {
 			slog.Warn("openai_auto_reset_scan_failed", "page", page, "error", err)
 			return
 		}
-		for i := range accounts {
-			account := &accounts[i]
-			// Do not use IsSchedulable: quota cooldowns are precisely what a reset recovers.
-			if resolveOpenAIAutoResetCreditPolicy(account, plusEnabled).Enabled {
-				candidates = append(candidates, *account)
-			}
-		}
+		allAccounts = append(allAccounts, accounts...)
 		if len(accounts) < openAIAutoResetBatchSize || pageInfo == nil || page >= pageInfo.Pages {
 			break
+		}
+	}
+	if fallbackErr == nil {
+		s.reconcileDotFallback(ctx, allAccounts, fallbackEnabled)
+	} else {
+		slog.Warn("openai_dot_fallback_setting_failed", "error", fallbackErr)
+	}
+	for i := range allAccounts {
+		account := &allAccounts[i]
+		// Include ordinary quota cooldowns and auto-Dot accounts for recovery.
+		if account.IsActive() && (resolveOpenAIAutoResetCreditPolicy(account, plusEnabled).Enabled || (fallbackEnabled && dotFallbackEligible(account, time.Now()))) {
+			candidates = append(candidates, *account)
 		}
 	}
 	orderOpenAIAutoResetAccounts(candidates, time.Now())
@@ -305,6 +313,9 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 			s.Notify(*account.ParentAccountID)
 		}
 		return nil
+	}
+	if err := s.refreshDotFallbackQuota(ctx, account); err != nil {
+		slog.Warn("openai_dot_fallback_quota_refresh_failed", "account_id", account.ID, "error", err)
 	}
 	config := s.resolveConfig(ctx, account)
 	if !config.Enabled {

@@ -200,6 +200,29 @@ func TestOpenAIDotRoutingSchedulerKeepsOriginalAccount(t *testing.T) {
 	}
 }
 
+func TestOpenAIDotRoutingAutoFallbackRecovery(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+	original, state, _ := dotRoutingFixture(t, 78102, 0)
+	state.AutoFallback = true
+	original.Extra = map[string]any{OpenAIDotFallbackActiveKey: false, "openai_dot_enabled": false}
+	svc := &OpenAIGatewayService{cfg: &config.Config{RunMode: config.RunModeSimple}, accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{*original}}}
+	group := int64(78100)
+	route, err := ResolveOpenAIDotContinuation(78102, OpenAIDotProtocolResponses, []byte(fmt.Sprintf(`{"previous_response_id":%q}`, state.LastResponse)))
+	require.NoError(t, err)
+	selected, _, err := svc.SelectAccountWithSchedulerForDotContinuation(context.Background(), route, &group, state.LastResponse, "", "gpt-routing", nil, OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses, false, false, true, PlatformOpenAI)
+	require.NoError(t, err)
+	require.True(t, selected.Account.IsOpenAIDotEnabled())
+	require.False(t, original.IsOpenAIDotEnabled())
+	svc.blockDotQuotaScheduling(original, time.Now().Add(time.Minute))
+	blocked, _, blockedErr := svc.SelectAccountWithSchedulerForDotContinuation(context.Background(), route, &group, state.LastResponse, "", "gpt-routing", nil, OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses, false, false, true, PlatformOpenAI)
+	require.Error(t, blockedErr)
+	require.Nil(t, blocked)
+	if selected.ReleaseFunc != nil {
+		selected.ReleaseFunc()
+	}
+}
+
 func TestOpenAIDotRoutingSlimSnapshot(t *testing.T) {
 	resetOpenAIAdvancedSchedulerSettingCacheForTest()
 	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)

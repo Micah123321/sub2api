@@ -20,11 +20,12 @@ const (
 // OpenAIDotContinuation is an immutable routing hint, never a session checkout.
 // The forwarder still atomically checks out the session before using it.
 type OpenAIDotContinuation struct {
-	apiKeyID   int64
-	accountID  int64
-	owner      string
-	responseID string
-	callIDs    []string
+	apiKeyID     int64
+	accountID    int64
+	owner        string
+	responseID   string
+	callIDs      []string
+	autoFallback bool
 }
 
 func dotRoutingOwner(owner string) (apiKeyID, accountID int64, ok bool) {
@@ -157,7 +158,7 @@ func ResolveOpenAIDotContinuation(apiKeyID int64, protocol string, body []byte) 
 		return nil, dotError(http.StatusBadRequest, "Submit all pending Dot tool results together")
 	}
 	_, accountID, _ := dotRoutingOwner(state.Owner)
-	return &OpenAIDotContinuation{apiKeyID: apiKeyID, accountID: accountID, owner: state.Owner, responseID: state.LastResponse, callIDs: ids}, nil
+	return &OpenAIDotContinuation{apiKeyID: apiKeyID, accountID: accountID, owner: state.Owner, responseID: state.LastResponse, callIDs: ids, autoFallback: state.AutoFallback}, nil
 }
 
 // OpenAIDotRoutingError exposes only client-facing routing errors to handlers.
@@ -172,7 +173,7 @@ func (r *OpenAIDotContinuation) validate() error {
 	dotSessions.Lock()
 	defer dotSessions.Unlock()
 	state := dotSessions.responses[r.responseID]
-	if state == nil || state.Owner != r.owner || state.LastResponse != r.responseID || !time.Now().Before(state.Expires) {
+	if state == nil || state.Owner != r.owner || state.AutoFallback != r.autoFallback || state.LastResponse != r.responseID || !time.Now().Before(state.Expires) {
 		return dotRoutingInvalid()
 	}
 	if state.Busy {
@@ -190,7 +191,7 @@ func (r *OpenAIDotContinuation) validate() error {
 }
 
 func (r *OpenAIDotContinuation) matchesAccount(account *Account, groupID *int64) bool {
-	return account != nil && account.ID == r.accountID && account.IsOpenAIDotEnabled() &&
+	return account != nil && account.ID == r.accountID && (account.IsOpenAIDotEnabled() || (r.autoFallback && account.IsOpenAIOAuth() && !account.IsShadow() && !account.IsOpenAIPersonalAccessToken() && !account.IsOpenAIAgentIdentity())) &&
 		account.IsSchedulable() && dotOwner(account, r.apiKeyID) == r.owner && openAIStickyAccountMatchesGroup(account, groupID)
 }
 
@@ -233,7 +234,7 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForDotContinuation(
 		// Scheduler candidates are slim metadata and omit workspace credentials.
 		// The hydrated selection below still verifies the complete owner identity.
 		candidate := &accounts[i]
-		found = candidate.IsOpenAIDotEnabled() && candidate.IsSchedulable() && openAIStickyAccountMatchesGroup(candidate, groupID)
+		found = (candidate.IsOpenAIDotEnabled() || continuation.autoFallback) && candidate.IsSchedulable() && openAIStickyAccountMatchesGroup(candidate, groupID)
 	}
 	if !found {
 		return nil, decision, dotError(http.StatusServiceUnavailable, "Original Dot account is unavailable or is not in this group")
@@ -256,6 +257,23 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForDotContinuation(
 			selection.ReleaseFunc()
 		}
 		return nil, decision, err
+	}
+	// A live auto-Dot conversation keeps its thread after ordinary quota recovers.
+	// Only this hydrated, owner-checked request gets the override; new requests use the saved mode.
+	if continuation.autoFallback && !selection.Account.IsOpenAIDotEnabled() {
+		copyAccount := *selection.Account
+		copyAccount.Extra = make(map[string]any, len(selection.Account.Extra)+1)
+		for key, value := range selection.Account.Extra {
+			copyAccount.Extra[key] = value
+		}
+		copyAccount.Extra[OpenAIDotFallbackActiveKey] = true
+		selection.Account = &copyAccount
+	}
+	if s.isDotQuotaSchedulingBlocked(selection.Account) {
+		if selection.ReleaseFunc != nil {
+			selection.ReleaseFunc()
+		}
+		return nil, decision, dotError(http.StatusServiceUnavailable, "Original Dot account is cooling down")
 	}
 	return selection, decision, nil
 }

@@ -48,17 +48,28 @@
           <details class="usage-explainer"><summary>查看调度与缓存保护规则</summary><div class="explanation-body"><p>开启后，同一手工优先级与能力分层内，有效到期日期越早越优先；同一到期日期先考虑 7d 零用量，再按重置时间、剩余额度和当前负载分配。缺少可用到期信息的账号继续按原规则排序。</p><p>优先使用上游订阅到期时间；仅 Plus 缺少有效字段时，按名称中独立的中文或 YYYY-MM-DD 日期加一个自然月估算，以北京时间起算，月末截到下个月最后一天。名称估算仅影响排序，不作为停用依据；未来、歧义或无效的名称日期不加急；仍属 Plus 的已过期估算保留排序优先权。</p><p>“即将到期”和“临近到期”按剩余 3 天、7 天分级提醒。提醒等级仅用于区分紧迫程度，实际分配仍按到期日期和上述规则排序；账号表按 7d 用量显示，不代表请求分配顺序。</p><p>已有对话保持原账号。短暂繁忙时优先等待，额度耗尽或持续故障时按恢复规则处理。账号级提示为参考，实际分配同时遵守分组、手工优先级、模型能力与并发限制。</p><p>用量缺失、采集超过 8 小时或重置时间已经过去时，等待有效数据，不继续加急旧周期。</p></div></details>
         </section>
 
+        <section class="scheduler-panel overview-card" aria-labelledby="dot-heading">
+          <div class="section-subheading"><h2 id="dot-heading">Dot 自动兜底</h2><span class="pill" :class="dotEnabled ? 'pill-ok' : 'pill-muted'">{{ dotEnabled === null ? '设置暂不可用' : dotEnabled ? '已开启' : '已关闭' }}</span></div>
+          <p class="scheduler-description">单个账号 7d 耗尽时优先切到 Dot。排除这些账号后，全池 5h 加权用量超过 80% 时，稳定选取一半符合条件的账号切换。条件解除后自动账号回到普通模式，手动 Dot 保持不变。</p>
+          <button v-if="dotEnabled !== null" class="button secondary dot-stop" type="button" :disabled="dotSaving" :aria-pressed="dotEnabled" @click="toggleDot"><Power :size="15"/>{{ dotSaving ? '正在保存…' : dotEnabled ? '关闭自动兜底' : '开启自动兜底' }}</button>
+          <p v-if="dotNotice" class="scheduling-legend" role="status">{{ dotNotice }}</p>
+        </section>
+
         <section class="accounts-panel overview-card">
           <div class="section-subheading"><h2>账号明细</h2><span>{{ panel.accounts.length }} 个账号 · 按 7d 用量排序</span></div>
-          <div v-if="!mobile" class="table-wrap">
+          <p class="dot-caption">Dot 5h / 7d 是最近 5 小时和 7 天已记录的实际请求用量，不是额外额度。统计自新版本起记录，旧版本期间的用量未知。</p>
+          <button v-if="mobile" class="button secondary mobile-layout-toggle" type="button" :aria-pressed="mobileTable" @click="mobileTable = !mobileTable"><Table2 :size="15"/>{{ mobileTable ? '切换为卡片' : '切换为横向表格' }}</button>
+          <div v-if="!mobile || mobileTable" class="table-wrap" role="region" aria-label="账号用量明细" tabindex="0">
             <table class="data-table usage-table">
-              <thead><tr><th>账号</th><th>操作</th><th>套餐</th><th>状态</th><th>5h 用量</th><th>5h 重置</th><th>7d 用量</th><th>7d 重置</th><th>调度参考</th><th>7d 预测</th></tr></thead>
+              <thead><tr><th>账号</th><th>操作</th><th>套餐</th><th>状态</th><th>当前模式</th><th>Dot 5h</th><th>Dot 7d</th><th>5h 用量</th><th>5h 重置</th><th>7d 用量</th><th>7d 重置</th><th>调度参考</th><th>7d 预测</th></tr></thead>
               <tbody>
                 <tr v-for="row in displayRows" :key="row.id">
                   <td class="cell-name" :title="row.name">{{ row.name }}</td>
                   <td><button type="button" class="button secondary row-refresh" :disabled="pendingRows.has(row.id)" :aria-busy="pendingRows.has(row.id)" :aria-label="row.name + '：刷新额度'" @click="refreshAccount(row.id)"><RefreshCw :size="14" :class="{ spin: pendingRows.has(row.id) }"/>{{ pendingRows.has(row.id) ? '查询中…' : '刷新额度' }}</button><small v-if="rowNotices[row.id]" class="refresh-notice" :class="rowNotices[row.id]?.tone" role="status">{{ rowNotices[row.id]?.text }}</small></td>
                   <td><span class="usage-plan" :class="row.plan">{{ row.planLabel }}</span></td>
                   <td><span class="pill" :class="row.statusClass">{{ row.statusText }}</span></td>
+                  <td><span class="pill" :class="row.dotModeClass">{{ row.dotMode }}</span><small v-if="row.dotReason" class="dot-detail">{{ row.dotReason }}</small></td>
+                  <td v-for="window in row.dotWindows" :key="window.key" class="dot-cell"><strong>{{ window.cost }}</strong><small v-if="window.detail" class="dot-detail" :title="window.tokens">{{ window.detail }}</small></td>
                   <td><div class="usage-cell"><div class="mini-bar"><div class="mini-fill" :class="row.fiveHour.barClass" :style="{ width: row.fiveHour.width }"></div></div><span>{{ row.fiveHour.percent }}</span></div></td>
                   <td :title="row.fiveHour.resetTime">{{ row.fiveHourCountdown }}</td>
                   <td><div class="usage-cell"><div class="mini-bar"><div class="mini-fill" :class="row.sevenDay.barClass" :style="{ width: row.sevenDay.width }"></div></div><span>{{ row.sevenDay.percent }}</span></div></td>
@@ -78,6 +89,8 @@
                 <div><div class="mobile-window-value"><span>5h 用量</span><strong :class="row.fiveHour.tone">{{ row.fiveHour.percent }}</strong></div><div class="mini-bar"><div class="mini-fill" :class="row.fiveHour.barClass" :style="{ width: row.fiveHour.width }"></div></div><p :title="row.fiveHour.resetTime">{{ row.fiveHourCountdown }}</p></div>
                 <div><div class="mobile-window-value"><span>7d 用量</span><strong :class="row.sevenDay.tone">{{ row.sevenDay.percent }}</strong></div><div class="mini-bar"><div class="mini-fill" :class="row.sevenDay.barClass" :style="{ width: row.sevenDay.width }"></div></div><p :title="row.sevenDay.resetTime">{{ row.sevenDayCountdown }}</p></div>
               </div>
+              <div class="mobile-scheduling"><span>当前模式</span><div><span class="pill" :class="row.dotModeClass">{{ row.dotMode }}</span><small v-if="row.dotReason" class="dot-detail">{{ row.dotReason }}</small></div></div>
+              <div class="mobile-dot-windows"><div v-for="window in row.dotWindows" :key="window.key" class="dot-cell"><span>{{ window.key }}</span><strong>{{ window.cost }}</strong><small v-if="window.detail" class="dot-detail" :title="window.tokens">{{ window.detail }}</small></div></div>
               <div class="mobile-scheduling"><span>调度参考</span><div class="mobile-scheduling-detail"><span class="scheduler-hint" :class="row.schedulingClass" :title="row.schedulingDetail">{{ row.schedulingLabel }}</span><small v-if="row.expiryLabel" class="scheduling-expiry">{{ row.expiryLabel }}</small></div></div>
               <div class="mobile-exhaust"><span>7d 预测</span><strong :class="row.predictionTone" :title="row.predictionDetail">{{ row.predictionLabel }}</strong></div>
             </article>
@@ -111,17 +124,22 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { ChevronLeft, ChevronRight, CircleAlert, DatabaseZap, Gauge, LoaderCircle, RefreshCw } from 'lucide-vue-next'
+import { ChevronLeft, ChevronRight, CircleAlert, DatabaseZap, Gauge, LoaderCircle, Power, RefreshCw, Table2 } from 'lucide-vue-next'
 import AppShell from '@/components/AppShell.vue'
 import PlusModelUsagePanel from '@/components/PlusModelUsagePanel.vue'
 import PlusDollarUsagePanel from '@/components/PlusDollarUsagePanel.vue'
 import PlusUsageAlertPanel from '@/components/PlusUsageAlertPanel.vue'
 import { api } from '@/api'
-import type { PlusUsageAccountRow, PlusUsagePanel } from '@shared/types'
+import type { DotUsageWindow, PlusUsageAccountRow, PlusUsagePanel } from '@shared/types'
 import { plusSchedulingDisplay } from '@shared/plus-scheduling-display'
 import { USAGE_PLANS, usagePlanLabel, type UsagePlan } from '@shared/usage-plans'
 
 const panel = shallowRef<PlusUsagePanel | null>(null)
+const mobileTable = ref(false)
+const dotEnabled = ref<boolean | null>(null)
+const dotSaving = ref(false)
+const dotNotice = ref('')
+let dotRevision = 0
 const schedulerEnabled = ref<boolean | null>(null)
 const loading = ref(false)
 const refreshing = ref(false)
@@ -243,6 +261,16 @@ function prepareWindow(used: number | null, reset: string | null) {
     barClass: utilClass(used ?? 0), tone: utilTone(used ?? 0), resetAt, resetTime: formatTimestamp(resetAt, timeFormatter)
   }
 }
+const dotMoney = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 })
+const dotCounts = new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 })
+function dotWindow(key: string, value?: DotUsageWindow) {
+  if (!value) return { key, cost: '暂不可用', detail: '', tokens: '' }
+  return {
+    key, cost: value.cost_usd > 0 && value.cost_usd < 0.0001 ? '<$0.0001' : dotMoney.format(value.cost_usd),
+    detail: value.requests.toLocaleString('zh-CN') + ' 次 · ' + dotCounts.format(value.input_tokens + value.output_tokens) + ' tokens',
+    tokens: '输入 ' + value.input_tokens.toLocaleString('zh-CN') + ' / 输出 ' + value.output_tokens.toLocaleString('zh-CN') + ' tokens'
+  }
+}
 function prepareRow(account: PlusUsageAccountRow) {
   const scheduling = account.scheduling
   const estimated = scheduling?.expiry_source === 'name_estimate'
@@ -257,6 +285,10 @@ function prepareRow(account: PlusUsageAccountRow) {
     account, id: account.account_id, name: account.account_name, plan: account.plan_type, planLabel: usagePlanLabel(account.plan_type),
     statusText: statusLabel(account.status), statusClass: account.status === 'active' ? 'pill-ok' : account.status === 'rate_limited' ? 'pill-warn' : 'pill-muted',
     fiveHour: prepareWindow(account.used_5h_percent, account.reset_5h_at), sevenDay: prepareWindow(account.used_7d_percent, account.reset_7d_at),
+    dotMode: account.mode === 'manual_dot' ? '手动 Dot' : account.mode === 'auto_dot' ? '自动 Dot' : account.mode === 'normal' ? '普通' : '模式未知',
+    dotModeClass: account.mode === 'auto_dot' ? 'pill-warn' : account.mode === 'manual_dot' ? 'pill-ok' : 'pill-muted',
+    dotReason: account.reason === '7d_exhausted' ? '7d 已耗尽' : account.reason === '5h_pool_pressure' ? '全池 5h 高用量' : '',
+    dotWindows: [dotWindow('Dot 5h', account.dot_usage?.five_hour), dotWindow('Dot 7d', account.dot_usage?.seven_day)],
     expiryLabel, schedulingSuffix, predictionLabel, predictionTone: accountPredictionTone(account), predictionDetail: accountPredictionDetail(account, predictionLabel)
   }
 }
@@ -314,9 +346,48 @@ async function refreshAccount(id: number) {
   } finally { pendingRows.value.delete(id) }
 }
 
+async function dotSettings(enabled?: boolean): Promise<boolean | null> {
+  const response = await fetch('/api/agent-admin/dot-fallback-settings', {
+    credentials: 'same-origin', cache: 'no-store',
+    ...(typeof enabled === 'boolean' && { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) })
+  })
+  if (response.status === 401) window.dispatchEvent(new CustomEvent('plugin-auth-expired'))
+  if (!response.ok) throw new Error('Dot 设置请求失败（HTTP ' + response.status + '）')
+  const data = await response.json()
+  return typeof data?.enabled === 'boolean' ? data.enabled : null
+}
+async function readDotSettings() {
+  if (dotSaving.value) return
+  const revision = ++dotRevision
+  const enabled = await dotSettings().catch(() => null)
+  if (!disposed && revision === dotRevision) dotEnabled.value = enabled
+}
+async function toggleDot() {
+  if (dotSaving.value || dotEnabled.value === null) return
+  const desired = !dotEnabled.value
+  ++dotRevision
+  dotSaving.value = true
+  dotNotice.value = ''
+  try {
+    const enabled = await dotSettings(desired)
+    if (enabled !== desired) throw new Error('后端未确认 Dot 自动兜底设置')
+    if (!disposed) {
+      dotEnabled.value = desired
+      dotNotice.value = desired ? '自动兜底已开启，后台将在一分钟内检查切换条件。' : '自动兜底已关闭，后台将在一分钟内恢复普通模式，手动 Dot 不受影响。'
+      void load(false, true)
+    }
+  } catch (cause) {
+    if (!disposed) {
+      dotEnabled.value = null
+      dotNotice.value = cause instanceof Error ? cause.message : '保存失败，请刷新确认状态。'
+    }
+  } finally { dotSaving.value = false }
+}
+
 async function load(force: boolean, afterWrite = false) {
   if (disposed || (!afterWrite && (document.hidden || loading.value || refreshing.value))) return
   // A read begun before a confirmed write must not replace a newer panel or its timer.
+  void readDotSettings()
   const revision = ++panelRead
   window.clearTimeout(refreshTimer)
   refreshOnResume = false
@@ -441,7 +512,12 @@ onUnmounted(() => {
 .accounts-panel .table-wrap { width: calc(100% + 48px); margin: 0 -24px; border: 0; border-top: 1px solid var(--border); border-radius: 0; box-shadow: none; }
 .scheduling-expiry { display: block; margin-top: 5px; font-size: 12px; color: var(--muted); white-space: nowrap; }
 .mobile-scheduling-detail { text-align: right; }
-.usage-table { min-width: 1190px; table-layout: auto; font-size: 14px; }
+.dot-stop { margin-top: 12px; }
+.dot-caption { margin: -8px 0 16px; color: var(--muted); font-size: 13px; line-height: 1.65; }
+.dot-cell strong { font-weight: 600; font-variant-numeric: tabular-nums; }
+.dot-detail { display: block; color: var(--muted); margin-top: 4px; font-size: 12px; line-height: 1.5; }
+.mobile-layout-toggle { margin: 0 0 16px; }
+.usage-table { min-width: 1530px; table-layout: auto; font-size: 14px; }
 .usage-table th { height: 46px; padding: 0 18px; font-size: 13px; font-weight: 500; }
 .usage-table td { height: 62px; padding: 12px 18px; }
 .usage-table th, .usage-table td { white-space: nowrap; }
@@ -483,6 +559,11 @@ onUnmounted(() => {
   .reset-grid { gap: 4px; }
   .reset-grid span { font-size: 13px; white-space: normal; }
   .reset-grid strong { font-size: 25px; }
+  .accounts-panel .table-wrap { width: calc(100% + 32px); margin: 0 -16px; }
+  .mobile-dot-windows { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; padding: 12px 0; margin-top: 12px; border-block: 1px solid var(--border); }
+  .mobile-dot-windows .dot-cell { display: grid; align-content: start; gap: 4px; overflow-wrap: anywhere; }
+  .mobile-dot-windows .dot-cell > span { font-size: 12px; color: var(--muted); }
+  .mobile-dot-windows .dot-detail { margin: 0; }
   .mobile-account-list { display: grid; margin: 0 -16px; }
   .mobile-account { padding: 20px 16px; border-top: 1px solid var(--border); }
   .mobile-account-heading { display: flex; align-items: flex-start; gap: 12px; }

@@ -101,7 +101,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
-	dotContinuation, err := service.ResolveOpenAIDotContinuation(apiKey.ID, service.OpenAIDotProtocolChat, body)
+	dotContinuation, err := service.ResolveOpenAIDotContinuationContext(c.Request.Context(), apiKey.ID, service.OpenAIDotProtocolChat, body)
 	if h.handleOpenAIDotRoutingError(c, err, false, streamStarted) {
 		return
 	}

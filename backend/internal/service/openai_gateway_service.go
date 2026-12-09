@@ -326,17 +326,21 @@ func (r *OpenAIForwardResult) SucceededForScheduling() bool {
 }
 
 const openAIResponsesUpstreamEndpoint = "/v1/responses"
+const openAIDotUpstreamEndpoint = "/grpc"
 
-// stampOpenAIResponsesUpstreamEndpoint records that this attempt hit the
-// Responses API. OpenCode Go / CN accounts cannot derive that from inbound
-// path (DeriveUpstreamEndpoint falls back to the client URL).
+// stampOpenAIResponsesUpstreamEndpoint preserves the actual transport selected
+// by this attempt, including Dot when a Responses-compatible result is returned.
 func stampOpenAIResponsesUpstreamEndpoint(c *gin.Context, result *OpenAIForwardResult) {
-	SetActualOpenAIUpstreamEndpoint(c, openAIResponsesUpstreamEndpoint)
-	if result == nil {
-		return
+	endpoint := GetActualOpenAIUpstreamEndpoint(c)
+	if endpoint == "" && result != nil {
+		endpoint = strings.TrimSpace(result.UpstreamEndpoint)
 	}
-	if strings.TrimSpace(result.UpstreamEndpoint) == "" {
-		result.UpstreamEndpoint = openAIResponsesUpstreamEndpoint
+	if endpoint == "" {
+		endpoint = openAIResponsesUpstreamEndpoint
+	}
+	SetActualOpenAIUpstreamEndpoint(c, endpoint)
+	if result != nil {
+		result.UpstreamEndpoint = endpoint
 	}
 }
 
@@ -499,6 +503,7 @@ type OpenAIGatewayService struct {
 
 	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
 	openaiAccountRuntimeBlockUntil      sync.Map // key: int64(accountID), value: time.Time
+	openaiDotQuotaBlockUntil            sync.Map // Dot cooldowns must not block recovered ordinary traffic.
 	openaiAccountRuntimeBlockLocks      sync.Map // key: int64(accountID), value: *sync.Mutex
 	openaiAccountRuntimeBlockGeneration sync.Map // key: int64(accountID), value: uint64
 	openaiAccountRuntimeBlockSequence   atomic.Uint64

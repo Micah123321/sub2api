@@ -518,6 +518,9 @@ func diffSettings(before *service.SystemSettings, after *service.SystemSettings,
 	if before.OpenAIPlusUsageSchedulerEnabled != after.OpenAIPlusUsageSchedulerEnabled {
 		changed = append(changed, service.SettingKeyOpenAIPlusUsageSchedulerEnabled)
 	}
+	if before.OpenAIDotFallbackEnabled != after.OpenAIDotFallbackEnabled {
+		changed = append(changed, service.SettingKeyOpenAIDotFallbackEnabled)
+	}
 	if before.OpenAIAdvancedSchedulerEnabled != after.OpenAIAdvancedSchedulerEnabled {
 		changed = append(changed, "openai_advanced_scheduler_enabled")
 	}
