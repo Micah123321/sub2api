@@ -19,6 +19,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 const openAIDotURL = "https://codex-cloud-backend.chatgpt.com/grpc"
@@ -260,6 +261,48 @@ type dotInput struct {
 	Schema                                              any
 }
 
+// Resolve once for the Cloud request and usage record; invalid explicit values
+// must not silently become the default effort.
+func dotReasoningEffort(body []byte, models ...string) (string, error) {
+	for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
+		value := gjson.GetBytes(body, path)
+		if !value.Exists() || value.Type == gjson.Null {
+			continue
+		}
+		if value.Type != gjson.String {
+			return "", dotError(400, "Unsupported Dot reasoning effort")
+		}
+		effort := strings.ToLower(strings.TrimSpace(value.String()))
+		switch effort {
+		case "":
+			continue
+		case "none", "minimal":
+			return "low", nil
+		case "low", "medium", "high", "xhigh", "max":
+			return effort, nil
+		default:
+			return "", dotError(400, "Unsupported Dot reasoning effort")
+		}
+	}
+	for _, model := range append(models, gjson.GetBytes(body, "model").String()) {
+		if effort := canonicalReasoningEffortFromModelSuffix(model); effort != "" {
+			if effort == "none" || effort == "minimal" {
+				effort = "low"
+			}
+			return effort, nil
+		}
+	}
+	return "medium", nil
+}
+
+func normalizeDotReasoningBody(body []byte, models ...string) ([]byte, error) {
+	effort, err := dotReasoningEffort(body, models...)
+	if err != nil {
+		return nil, err
+	}
+	return sjson.SetBytes(body, "reasoning.effort", effort)
+}
+
 func parseDotInput(body []byte) (*dotInput, error) {
 	if !gjson.ValidBytes(body) {
 		return nil, dotError(400, "Invalid Dot request JSON")
@@ -278,14 +321,10 @@ func parseDotInput(body []byte) (*dotInput, error) {
 	default:
 		return nil, dotError(400, "Unsupported Dot service tier")
 	}
-	switch p.Effort {
-	case "":
-		p.Effort = "medium"
-	case "none", "minimal":
-		p.Effort = "low"
-	case "low", "medium", "high", "xhigh", "max":
-	default:
-		return nil, dotError(400, "Unsupported Dot reasoning effort")
+	var effortErr error
+	p.Effort, effortErr = dotReasoningEffort(body)
+	if effortErr != nil {
+		return nil, effortErr
 	}
 	if root.Get("background").Bool() {
 		return nil, dotError(400, "Dot background responses are not supported")

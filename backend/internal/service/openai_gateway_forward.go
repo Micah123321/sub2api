@@ -1050,6 +1050,14 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 		return nil, wsErr
 	}
 
+	if account.IsOpenAIDotEnabled() {
+		var dotErr error
+		body, dotErr = normalizeDotReasoningBody(body, upstreamModel, billingModel, originalModel)
+		if dotErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"type": "invalid_request_error", "message": dotErr.Error()}})
+			return nil, dotErr
+		}
+	}
 	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
 	// 国产模型默认 effort 补充：此处 reqModel 已被 mapping 重写为 billingModel。
 	reasoningEffort = ApplyThinkingEnabledFallback(reasoningEffort, body, reqModel)

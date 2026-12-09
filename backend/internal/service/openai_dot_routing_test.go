@@ -200,6 +200,39 @@ func TestOpenAIDotRoutingSchedulerKeepsOriginalAccount(t *testing.T) {
 	}
 }
 
+func TestOpenAIDotRoutingSlimSnapshot(t *testing.T) {
+	resetOpenAIAdvancedSchedulerSettingCacheForTest()
+	t.Cleanup(resetOpenAIAdvancedSchedulerSettingCacheForTest)
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("workspaceChanged=%v", changed), func(t *testing.T) {
+			original, state, _ := dotRoutingFixture(t, 78102, 0)
+			slim := *original
+			slim.Credentials = nil
+			full := *original
+			if changed {
+				full.Credentials = map[string]any{"chatgpt_account_id": "other-workspace"}
+			}
+			cache := &openAISnapshotCacheStub{snapshotAccounts: []*Account{&slim}, accountsByID: map[int64]*Account{full.ID: &full}}
+			svc := &OpenAIGatewayService{cfg: &config.Config{RunMode: config.RunModeSimple}, accountRepo: schedulerTestOpenAIAccountRepo{accounts: []Account{full}}, schedulerSnapshot: &SchedulerSnapshotService{cache: cache}}
+			group := int64(78100)
+			route, err := ResolveOpenAIDotContinuation(78102, OpenAIDotProtocolResponses, []byte(fmt.Sprintf(`{"previous_response_id":%q}`, state.LastResponse)))
+			require.NoError(t, err)
+			selected, _, err := svc.SelectAccountWithSchedulerForDotContinuation(context.Background(), route, &group, state.LastResponse, "", "gpt-routing", nil, OpenAIUpstreamTransportAny, OpenAIEndpointCapabilityResponses, false, false, true, PlatformOpenAI)
+			if changed {
+				require.Error(t, err)
+				require.Nil(t, selected)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, selected)
+			require.Equal(t, full.ID, selected.Account.ID)
+			if selected.ReleaseFunc != nil {
+				selected.ReleaseFunc()
+			}
+		})
+	}
+}
+
 func TestOpenAIDotRoutingRejectsSessionAdvanceBeforeScheduling(t *testing.T) {
 	_, state, _ := dotRoutingFixture(t, 78102, 0)
 	route, err := ResolveOpenAIDotContinuation(78102, OpenAIDotProtocolResponses, []byte(fmt.Sprintf(`{"previous_response_id":%q}`, state.LastResponse)))

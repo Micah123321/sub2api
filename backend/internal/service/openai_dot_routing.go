@@ -230,7 +230,10 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForDotContinuation(
 			excluded[accounts[i].ID] = struct{}{}
 			continue
 		}
-		found = continuation.matchesAccount(&accounts[i], groupID)
+		// Scheduler candidates are slim metadata and omit workspace credentials.
+		// The hydrated selection below still verifies the complete owner identity.
+		candidate := &accounts[i]
+		found = candidate.IsOpenAIDotEnabled() && candidate.IsSchedulable() && openAIStickyAccountMatchesGroup(candidate, groupID)
 	}
 	if !found {
 		return nil, decision, dotError(http.StatusServiceUnavailable, "Original Dot account is unavailable or is not in this group")
