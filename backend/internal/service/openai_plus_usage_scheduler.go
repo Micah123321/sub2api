@@ -19,7 +19,7 @@ func (s *OpenAIGatewayService) ShouldWaitForOpenAIPlusUsageSession(ctx context.C
 }
 
 func isOpenAIPlusUsageAccount(a *Account) bool {
-	return a != nil && a.IsOpenAIOAuth() && !a.IsShadow() && supportsOpenAIUsagePlan(openAIUsageAccountPlan(a))
+	return a != nil && a.IsOpenAIOAuth() && !a.IsShadow() && !a.IsOpenAIDotEnabled() && supportsOpenAIUsagePlan(openAIUsageAccountPlan(a))
 }
 
 // Match the panel: explicit credentials take precedence over older metadata.

@@ -1722,6 +1722,22 @@ export default {
         usageTrend: '30-Day Cost & Request Trend',
         noData: 'No usage data available for this account'
       },
+      dot: {
+        channel: 'Dot cloud channel',
+        channelHint: 'Route this account through Dot. Available quota is determined by the server.',
+        compatibility: 'Dot does not support WebSocket or Compact yet. Their settings are preserved and apply again when Dot is off.',
+        usage: 'Dot usage',
+        unknown: 'Quota sharing is unknown',
+        shared: 'Quota is shared with the account',
+        independent: 'Server reports independent quota',
+        empty: 'No usage windows reported',
+        emptyLimit: 'No windows reported for this limit',
+        primary: 'Pri',
+        secondary: 'Sec',
+        fetched: 'Fetched',
+        refresh: 'Refresh Dot usage',
+        error: 'Dot usage request failed'
+      },
       usageWindow: {
         statsTitle: '5-Hour Window Usage Statistics',
         statsTitleDaily: 'Daily Usage Statistics',

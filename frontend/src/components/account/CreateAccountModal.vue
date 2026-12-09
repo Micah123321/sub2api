@@ -3361,6 +3361,25 @@
         </div>
       </div>
 
+      <div v-if="supportsDot" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="flex items-center justify-between gap-4">
+          <div class="min-w-0">
+            <label for="create-openai-dot" class="input-label mb-0">{{ t('admin.accounts.dot.channel') }}</label>
+            <p id="create-openai-dot-hint" class="input-hint">{{ t('admin.accounts.dot.channelHint') }}</p>
+          </div>
+          <Toggle
+            id="create-openai-dot"
+            :model-value="openaiDotEnabled"
+            @update:model-value="setDotEnabled"
+            data-testid="create-openai-dot-toggle"
+            aria-describedby="create-openai-dot-hint"
+          />
+        </div>
+        <p v-if="openaiDotEnabled" class="mt-2 text-xs text-amber-700 dark:text-amber-400">
+          {{ t('admin.accounts.dot.compatibility') }}
+        </p>
+      </div>
+
       <!-- OpenAI WS Mode 三态（off/ctx_pool/passthrough） -->
       <div
         v-if="form.platform === 'openai' && (accountCategory === 'oauth-based' || accountCategory === 'apikey')"
@@ -4733,6 +4752,14 @@ const openaiPassthroughEnabled = ref(false)
 const openaiPassthroughModelFilterEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
+const supportsDot = computed(() => form.platform === 'openai' && form.type === 'oauth' &&
+  !['agent_identity', 'codex_pat'].includes(oauthFlowRef.value?.inputMethod || ''))
+const openaiDotEnabled = ref(false)
+const dotTouched = ref(false)
+const setDotEnabled = (enabled: boolean) => {
+  openaiDotEnabled.value = enabled
+  dotTouched.value = true
+}
 const openAILongContextBillingEnabled = ref(false)
 const openAILongContextBillingTouched = ref(false)
 const openAICompactMode = ref<OpenAICompactMode>('auto')
@@ -5243,6 +5270,8 @@ watch(
       openaiPassthroughEnabled.value = false
       openaiPassthroughModelFilterEnabled.value = false
       openaiFlattenNamespacesEnabled.value = false
+      openaiDotEnabled.value = false
+      dotTouched.value = false
       openAIEndpointCapabilities.value = ['chat_completions', 'embeddings']
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
@@ -5704,6 +5733,8 @@ const resetForm = () => {
   openaiPassthroughEnabled.value = false
   openaiPassthroughModelFilterEnabled.value = false
   openaiFlattenNamespacesEnabled.value = false
+  openaiDotEnabled.value = false
+  dotTouched.value = false
   openAILongContextBillingEnabled.value = false
   openAILongContextBillingTouched.value = false
   openAICompactMode.value = 'auto'
@@ -5776,6 +5807,7 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   }
 
   const extra: Record<string, unknown> = { ...(base || {}) }
+  if (supportsDot.value) extra.openai_dot_enabled = openaiDotEnabled.value
   if (accountCategory.value === 'oauth-based') {
     extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
     extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
@@ -5857,6 +5889,8 @@ const buildOpenAICodexImportExtra = (): Record<string, unknown> | undefined => {
   if (!extra) {
     return undefined
   }
+  // Imports may update existing accounts: leave their channel alone unless explicitly set.
+  if (!dotTouched.value) delete extra.openai_dot_enabled
   if (!openAILongContextBillingTouched.value) {
     delete extra.openai_long_context_billing_enabled
   }

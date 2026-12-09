@@ -1279,6 +1279,7 @@ export interface Account {
   opencode_go_usage?: OpenCodeGoUsageState
   // Extra fields including Codex usage, OpenAI compact capability, and model-level rate limits.
   extra?: (CodexUsageSnapshot & OpenAICompactState & {
+    openai_dot_enabled?: boolean
     model_rate_limits?: Record<string, { rate_limited_at: string; rate_limit_reset_at: string }>
     antigravity_credits_overages?: Record<string, { activated_at: string; active_until: string }>
     upstream_billing_probe_enabled?: boolean
@@ -1505,7 +1506,23 @@ export interface GrokBillingSummary {
   failed_windows?: string[]
 }
 
+export interface DotUsageInfo {
+  source: 'dot'
+  quota_scope: 'unknown' | 'shared' | 'independent'
+  fetched_at: string
+  limits: Array<{
+    id: string
+    name: string
+    primary?: UsageProgress
+    secondary?: UsageProgress
+    primary_window_minutes?: number
+    secondary_window_minutes?: number
+  }>
+  error?: string
+}
+
 export interface AccountUsageInfo {
+  dot?: DotUsageInfo
   source?: 'passive' | 'active'
   updated_at: string | null
   five_hour: UsageProgress | null

@@ -277,6 +277,13 @@ func usageQuotaTiers(usage *UsageInfo) []domain.MonitorQuotaTier {
 		return nil
 	}
 	tiers := make([]domain.MonitorQuotaTier, 0, 8)
+	if usage.Dot != nil {
+		for _, limit := range usage.Dot.Limits {
+			appendProgressTier(&tiers, "dot-primary", limit.ID, limit.Primary)
+			appendProgressTier(&tiers, "dot-secondary", limit.ID, limit.Secondary)
+		}
+		return tiers
+	}
 	appendProgressTier(&tiers, "5h", "", usage.FiveHour)
 	appendProgressTier(&tiers, "7d", "", usage.SevenDay)
 	appendProgressTier(&tiers, "7d-sonnet", "", usage.SevenDaySonnet)
@@ -492,6 +499,9 @@ func isCredentialErrorMessage(msg string) bool {
 func usageFailureInfo(usage *UsageInfo) (failed, credentialInvalid bool, msg string) {
 	if usage == nil {
 		return false, false, ""
+	}
+	if usage.Dot != nil && usage.Dot.Error != "" {
+		return true, false, usage.Dot.Error
 	}
 	if usage.ErrorCode == "quota_unknown" || usage.ErrorCode == errorCodeQuotaRefreshFailed {
 		return false, false, ""

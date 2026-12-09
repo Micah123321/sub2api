@@ -2163,6 +2163,24 @@
         </div>
       </div>
 
+      <div v-if="supportsDot" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="flex items-center justify-between gap-4">
+          <div class="min-w-0">
+            <label for="edit-openai-dot" class="input-label mb-0">{{ t('admin.accounts.dot.channel') }}</label>
+            <p id="edit-openai-dot-hint" class="input-hint">{{ t('admin.accounts.dot.channelHint') }}</p>
+          </div>
+          <Toggle
+            id="edit-openai-dot"
+            v-model="openaiDotEnabled"
+            data-testid="edit-openai-dot-toggle"
+            aria-describedby="edit-openai-dot-hint"
+          />
+        </div>
+        <p v-if="openaiDotEnabled" class="mt-2 text-xs text-amber-700 dark:text-amber-400">
+          {{ t('admin.accounts.dot.compatibility') }}
+        </p>
+      </div>
+
       <!-- OpenAI WS Mode 三态（off/ctx_pool/passthrough） -->
       <div
         v-if="account?.platform === 'openai' && (account?.type === 'oauth' || account?.type === 'setup-token' || account?.type === 'apikey')"
@@ -4196,6 +4214,9 @@ const openaiPassthroughEnabled = ref(false)
 const openaiPassthroughModelFilterEnabled = ref(false)
 // OpenAI Codex namespace 工具摊平兼容开关（仅 OAuth），缺省关闭即原样保留
 const openaiFlattenNamespacesEnabled = ref(false)
+const supportsDot = computed(() => props.account?.platform === 'openai' && props.account.type === 'oauth' && !isSparkShadow.value &&
+  !['personalaccesstoken', 'agentidentity'].includes(String(props.account.credentials?.auth_mode || props.account.credentials?.openai_auth_mode || '').trim().toLowerCase().replace(/[\s_-]+/g, '')))
+const openaiDotEnabled = ref(false)
 const openAILongContextBillingEnabled = ref(false)
 // OpenAI 订阅档位（Plus / Pro 20x / Pro 5x / Business Standard / Business Premium / Free）手动覆盖值,
 // 存于 credentials.plan_type;'' 表示清空/自动识别
@@ -4700,6 +4721,7 @@ const syncFormFromAccount = (newAccount: Account | null) => {
   openaiPassthroughEnabled.value = false
   openaiPassthroughModelFilterEnabled.value = false
   openaiFlattenNamespacesEnabled.value = false
+  openaiDotEnabled.value = supportsDot.value && extra?.openai_dot_enabled === true
   openAILongContextBillingEnabled.value = false
   editPlanType.value = ''
   openAICompactMode.value = 'auto'
@@ -6249,6 +6271,7 @@ const handleSubmit = async () => {
     if (props.account.platform === 'openai' && (props.account.type === 'oauth' || props.account.type === 'setup-token' || props.account.type === 'apikey')) {
       const currentExtra = (props.account.extra as Record<string, unknown>) || {}
       const newExtra: Record<string, unknown> = { ...currentExtra }
+      if (supportsDot.value) newExtra.openai_dot_enabled = openaiDotEnabled.value
       const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
       if (props.account.type === 'oauth' || props.account.type === 'setup-token') {
         newExtra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value

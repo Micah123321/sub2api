@@ -122,6 +122,14 @@
       </ClaudeResetCreditsCell>
     </template>
 
+    <DotUsagePanel
+      v-else-if="isDotAccount"
+      :usage="usageInfo?.dot"
+      :error="error || usageInfo?.error || usageInfo?.error_code"
+      :loading="loading || activeQueryLoading"
+      @refresh="loadActiveUsage"
+    />
+
     <!-- OpenAI OAuth accounts: single source from /usage API -->
     <template v-else-if="account.platform === 'openai' && account.type === 'oauth'">
       <div
@@ -775,6 +783,7 @@ import { formatCompactNumber, formatDateTime } from '@/utils/format'
 import { isOfficialGeminiBaseUrl } from '@/utils/geminiExplicitCache'
 import { supportsAccountQuota } from '@/utils/accountQuota'
 import UsageProgressBar from './UsageProgressBar.vue'
+import DotUsagePanel from './DotUsagePanel.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
 import OpenAIQuotaResetCell from './OpenAIQuotaResetCell.vue'
@@ -941,6 +950,9 @@ const openAISevenDayEstimatedTotalCost = computed(() => {
   return Number.isFinite(estimate) && estimate > 0 ? estimate : null
 })
 
+const isDotAccount = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth' &&
+  props.account.parent_account_id == null && props.account.extra?.openai_dot_enabled === true &&
+  !['personalaccesstoken', 'agentidentity'].includes(String(props.account.credentials?.auth_mode || props.account.credentials?.openai_auth_mode || '').trim().toLowerCase().replace(/[\s_-]+/g, '')))
 const openAIUsageRefreshKey = computed(() => buildOpenAIUsageRefreshKey(props.account))
 
 const shouldAutoLoadUsageOnMount = computed(() => {
@@ -1579,22 +1591,25 @@ const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?
   loading.value = true
   error.value = null
 
+  const account = props.account
+  const dot = isDotAccount.value
+  const isCurrent = () => !unmounted.value && account.id === props.account.id && dot === isDotAccount.value
   try {
-		const fetchFn = () => options?.source
-			? adminAPI.accounts.getUsage(props.account.id, options.source, options.bypassCache === true)
-			: adminAPI.accounts.getUsage(props.account.id)
-    const result = await enqueueUsageRequest(props.account, fetchFn)
-    if (!unmounted.value) {
+    const fetchFn = () => options?.source
+      ? adminAPI.accounts.getUsage(account.id, options.source, options.bypassCache === true)
+      : adminAPI.accounts.getUsage(account.id)
+    const result = await enqueueUsageRequest(account, fetchFn)
+    if (isCurrent()) {
       usageInfo.value = result
-      _usageCache.set(props.account.id, { data: result, ts: Date.now() })
+      _usageCache.set(account.id, { data: result, ts: Date.now() })
     }
   } catch (e: any) {
-    if (!unmounted.value) {
+    if (isCurrent()) {
       error.value = t('common.error')
       console.error('Failed to load usage:', e)
     }
   } finally {
-    if (!unmounted.value) loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -1649,17 +1664,20 @@ const attachVisibilityObserver = () => {
 }
 
 const loadActiveUsage = async () => {
+  if (activeQueryLoading.value) return
   const accountID = props.account.id
+  const dot = isDotAccount.value
+  const isCurrent = () => !unmounted.value && props.account.id === accountID && dot === isDotAccount.value
   activeQueryLoading.value = true
   error.value = null
   try {
     const result = await adminAPI.accounts.getUsage(accountID, 'active', true)
-    if (!unmounted.value && props.account.id === accountID) {
+    if (isCurrent()) {
       usageInfo.value = result
       _usageCache.set(accountID, { data: result, ts: Date.now() })
     }
   } catch (e: any) {
-    if (!unmounted.value && props.account.id === accountID) {
+    if (isCurrent()) {
       error.value = t('common.error')
       console.error('Failed to load active usage:', e)
     }
@@ -1830,8 +1848,14 @@ watch(
   { flush: 'post' }
 )
 
-watch(openAIUsageRefreshKey, (nextKey, prevKey) => {
-  if (!prevKey || nextKey === prevKey) return
+watch([openAIUsageRefreshKey, isDotAccount], ([nextKey, dot], [prevKey, wasDot]) => {
+  if (!prevKey || (nextKey === prevKey && dot === wasDot)) return
+  if (dot !== wasDot) {
+    usageInfo.value = null
+    error.value = null
+    loading.value = false
+    _usageCache.delete(props.account.id)
+  }
   if (props.account.platform !== 'openai' || props.account.type !== 'oauth') return
 
   if (isBatchManaged.value) {

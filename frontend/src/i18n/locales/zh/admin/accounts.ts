@@ -519,6 +519,22 @@ export default {
           unavailableDesc: '服务不可用 - 暂停 30 分钟'
         }
       },
+      dot: {
+        channel: 'Dot 云端通道',
+        channelHint: '开启后，通过 Dot 云端通道使用此账号。实际可用额度以服务器返回为准。',
+        compatibility: 'Dot 暂不支持 WebSocket 和 Compact。已保存的设置会保留，关闭 Dot 后重新生效。',
+        usage: 'Dot 用量',
+        unknown: '额度归属尚未确认',
+        shared: '与账号共享额度',
+        independent: '服务器报告为独立额度',
+        empty: '服务器未返回用量窗口',
+        emptyLimit: '该限制暂无窗口数据',
+        primary: '主',
+        secondary: '次',
+        fetched: '采集时间',
+        refresh: '刷新 Dot 用量',
+        error: 'Dot 用量查询失败'
+      },
       usageWindow: {
         statsTitle: '5小时窗口用量统计',
         statsTitleDaily: '每日用量统计',

@@ -56,6 +56,12 @@ func ResponsesToChatCompletions(resp *ResponsesResponse, model string) *ChatComp
 					Arguments: item.Arguments,
 				},
 			})
+		case "custom_tool_call":
+			// Only Dot additions opt into custom calls; retain existing provider behavior.
+			if !strings.HasPrefix(item.CallID, "call_dot_") {
+				continue
+			}
+			toolCalls = append(toolCalls, ChatToolCall{ID: item.CallID, Type: "function", Function: ChatFunctionCall{Name: item.Name, Arguments: item.Input}})
 		case "reasoning":
 			reasoningText += responsesReasoningText(item)
 		case "web_search_call":

@@ -221,7 +221,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		return nil, fmt.Errorf("marshal responses request: %w", err)
 	}
 
-	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok {
+	if account.IsOpenAIDotEnabled() {
+		responsesBody, err = dotRestoreAnthropicToolResults(responsesBody, body)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if account.UsesOpenAICodexProtocol() && account.Platform != PlatformGrok && !account.IsOpenAIDotEnabled() {
 		var reqBody map[string]any
 		if err := json.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -429,7 +435,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				return nil, fmt.Errorf("build grok retry request: %w", err)
 			}
 		}
-		resp, err = s.doOpenAIUpstream(upstreamReq, proxyURL, account)
+		resp, err = s.doOpenAIUpstreamRequest(upstreamReq, proxyURL, account, c)
 		if err != nil {
 			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
 		}

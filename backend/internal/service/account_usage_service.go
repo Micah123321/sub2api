@@ -117,6 +117,9 @@ const (
 
 // UsageCache 封装账户使用量相关的缓存
 type UsageCache struct {
+	dotCache  sync.Map
+	dotFlight singleflight.Group
+
 	apiCache          sync.Map           // accountID -> *apiUsageCache
 	windowStatsCache  sync.Map           // accountID -> *windowStatsCache
 	antigravityCache  sync.Map           // accountID -> *antigravityUsageCache
@@ -197,6 +200,8 @@ type AICredit struct {
 
 // UsageInfo 账号使用量信息
 type UsageInfo struct {
+	Dot *OpenAIDotUsageInfo `json:"dot,omitempty"`
+
 	Source             string         `json:"source,omitempty"`               // "passive" or "active"
 	UpdatedAt          *time.Time     `json:"updated_at,omitempty"`           // 更新时间
 	FiveHour           *UsageProgress `json:"five_hour"`                      // 5小时窗口
@@ -753,6 +758,9 @@ func (s *AccountUsageService) syncActiveToPassive(ctx context.Context, account *
 }
 
 func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *Account, force bool) (*UsageInfo, error) {
+	if account.IsOpenAIDotEnabled() {
+		return s.getOpenAIDotUsage(ctx, account, force), nil
+	}
 	now := time.Now()
 	usage := &UsageInfo{Source: "passive"}
 
