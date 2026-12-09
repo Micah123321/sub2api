@@ -951,13 +951,22 @@ func (s *OpenAIGatewayService) handleErrorResponsePassthrough(
 		Detail:               upstreamDetail,
 		UpstreamResponseBody: upstreamDetail,
 	})
+	clientHeaders := resp.Header
+	if account.IsOpenAIOAuthLike() {
+		// Upstream retry hints are not local recovery deadlines. Only explicit
+		// rate limits qualify, using the same parser and cap as the handler path.
+		clientHeaders = make(http.Header)
+		if seconds, ok := UpstreamRateLimitRetryAfterSeconds(resp.StatusCode, resp.Header, responseBody, DownstreamRetryAfterMaxSeconds(s.cfg)); ok {
+			clientHeaders.Set("Retry-After", strconv.Itoa(seconds))
+		}
+	}
 	// context-window 超限是确定性请求失败（shouldFailoverOpenAIPassthroughResponse
 	// 已保证不切号），其文案对客户端可操作（如触发自动压缩）；在净化信封内保留
 	// 脱敏后的上游消息，而不是抹成通用文案。
 	if isOpenAIContextWindowError(upstreamMsg, body) && upstreamMsg != "" {
-		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, resp.Header, upstreamMsg)
+		writeOpenAIPassthroughErrorEnvelope(c, resp.StatusCode, clientHeaders, upstreamMsg)
 	} else {
-		writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, resp.Header)
+		writeSanitizedOpenAIPassthroughError(c, resp.StatusCode, clientHeaders)
 	}
 
 	return fmt.Errorf("upstream error: %d (client response sanitized)", resp.StatusCode)
@@ -2407,8 +2416,9 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if err != nil {
 		return nil, fmt.Errorf("restore OpenAI Responses client tools: %w", err)
 	}
-	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
-		c.Data(resp.StatusCode, contentType, body)
+	clientBody := stripOpenAISafetyReviewDetailsFromFailedResponseForClient(body)
+	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, clientBody) {
+		c.Data(resp.StatusCode, contentType, clientBody)
 	}
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,

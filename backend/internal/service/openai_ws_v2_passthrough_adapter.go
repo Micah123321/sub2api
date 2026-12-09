@@ -359,9 +359,10 @@ func (l *openAIWSPassthroughTurnLifecycle) finishTerminalWrite(succeeded bool, o
 }
 
 type openAIWSPassthroughFirstOutputFrameConn struct {
-	inner             openaiwsv2.FrameConn
-	resolveDeadline   func(payload []byte) openAIWSPassthroughFirstOutputDeadline
-	activeReadTimeout time.Duration
+	inner               openaiwsv2.FrameConn
+	resolveDeadline     func(payload []byte) openAIWSPassthroughFirstOutputDeadline
+	activeReadTimeout   time.Duration
+	normalizeCodexInput bool
 
 	mu              sync.Mutex
 	state           openAIWSPassthroughFirstOutputDeadlineState
@@ -460,6 +461,14 @@ func (c *openAIWSPassthroughFirstOutputFrameConn) ReadFrame(ctx context.Context)
 func (c *openAIWSPassthroughFirstOutputFrameConn) WriteFrame(ctx context.Context, msgType coderws.MessageType, payload []byte) error {
 	if c == nil || c.inner == nil {
 		return errOpenAIWSConnClosed
+	}
+	// Normalize only the outbound copy, for both the first and later turns.
+	if c.normalizeCodexInput && (msgType == coderws.MessageText || msgType == coderws.MessageBinary) && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
+		normalized, _, err := normalizeOpenAIWSCodexStringInput(payload)
+		if err != nil {
+			return fmt.Errorf("normalize codex websocket input: %w", err)
+		}
+		payload = normalized
 	}
 	generation := uint64(0)
 	if msgType == coderws.MessageText && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
@@ -641,9 +650,12 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if msgType == coderws.MessageText {
+	if msgType == coderws.MessageText || (msgType == coderws.MessageBinary && gjson.ValidBytes(payload)) {
 		if normalized, changed := normalizeCompletedImageGenerationStatus(payload); changed {
 			payload = normalized
+		}
+		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(payload); ok {
+			payload = stripped
 		}
 		if c.restoreResponseModel != nil {
 			payload = c.restoreResponseModel(payload)
@@ -923,9 +935,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return errors.New("openai ws passthrough upstream connection does not support frame relay")
 	}
 	relayUpstreamFrameConn := &openAIWSPassthroughFirstOutputFrameConn{
-		inner:             upstreamFrameConn,
-		activeReadTimeout: s.openAIWSPassthroughIdleTimeout(),
-		deadlineChanged:   make(chan struct{}, 1),
+		inner:               upstreamFrameConn,
+		normalizeCodexInput: account.UsesOpenAICodexProtocol(),
+		activeReadTimeout:   s.openAIWSPassthroughIdleTimeout(),
+		deadlineChanged:     make(chan struct{}, 1),
 		resolveDeadline: func(payload []byte) openAIWSPassthroughFirstOutputDeadline {
 			reasoningEffort := ""
 			if current := usageMeta.reasoningEffort.Load(); current != nil {
