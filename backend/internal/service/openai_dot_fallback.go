@@ -86,7 +86,45 @@ type dotFallbackWindow struct {
 
 // Keep the same observation precedence and reset semantics as the Plus/Team
 // panel's currentCodexUsage; explicit null means unknown, never zero.
+// Match the live panel's confirmed absence of a Plus five-hour window.
+func dotFallbackNoFiveHour(a *Account) bool {
+	if openAIUsageAccountPlan(a) != "plus" {
+		return false
+	}
+	snapshot, ok := a.Extra["codex_quota_usage_snapshot"].(map[string]any)
+	if !ok {
+		return false
+	}
+	if plan := snapshot["plan_type"]; plan != nil && plan != "" && plan != "plus" {
+		return false
+	}
+	limits, ok := snapshot["rate_limit"].(map[string]any)
+	if !ok {
+		return false
+	}
+	durations := map[float64]bool{}
+	for _, key := range []string{"primary_window", "secondary_window"} {
+		if limits[key] == nil {
+			continue
+		}
+		slot, ok := limits[key].(map[string]any)
+		if !ok {
+			return false
+		}
+		seconds, ok := resolveAccountExtraNumber(slot, "limit_window_seconds")
+		if !ok || (seconds != 18000 && seconds != 604800 && seconds != 2592000) || durations[seconds] {
+			return false
+		}
+		durations[seconds] = true
+	}
+	observed, _ := resolveAccountExtraNumber(a.Extra, "codex_5h_window_minutes")
+	return len(durations) > 0 && !durations[18000] && observed != 300
+}
+
 func dotFallbackUsage(a *Account, window string, now time.Time) dotFallbackWindow {
+	if window == "5h" && dotFallbackNoFiveHour(a) {
+		return dotFallbackWindow{}
+	}
 	prefix := "codex_" + window
 	alternate := "primary"
 	if window == "7d" {

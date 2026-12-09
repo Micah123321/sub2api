@@ -62,6 +62,13 @@ describe('admin Dot observability', () => {
     expect(admin.accounts.find(a => a.account_id === 2)).toMatchObject({ mode: 'normal', dot_usage: null })
   })
 
+  it('preserves weekly-only accounts without counting stale five-hour data', async () => {
+    const account = { ...sample, extra: { plan_type: 'plus', codex_5h_used_percent: 100, codex_7d_used_percent: 20, codex_quota_usage_snapshot: { plan_type: 'plus', rate_limit: { primary_window: { limit_window_seconds: 604800 } } } } }
+    vi.spyOn(upstream, 'listAccounts').mockResolvedValue({ items: [account], pages: 1, page: 1, page_size: 100, total: 1 })
+    const panel = await getPlusUsagePanel({ sessionHash: 'fixture' })
+    expect(panel.accounts[0]).toMatchObject({ five_hour_limit: 'weekly_only', used_5h_percent: null, reset_5h_at: null, used_7d_percent: 20 })
+  })
+
   it('projects settings without other admin keys and does not write to an old backend', async () => {
     const outbound = vi.fn(async () => Response.json({ code: 0, data: { other: 'private' } }))
     vi.stubGlobal('fetch', outbound)

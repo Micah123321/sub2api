@@ -1,5 +1,5 @@
 import type { Account, AccountDotUsage, DotFallbackReason, DotMode, DotUsageWindow, PlusUsageAccountRow, PlusUsagePanel, PlusUsageRefreshResult, PlusUsageTrendPoint } from '../shared/types.js'
-import { currentCodexUsage, isUsagePanelAccount, usagePanelPlan } from './account-inspection.js'
+import { currentCodexUsage, isUsagePanelAccount, plusFiveHourLimit, usagePanelPlan } from './account-inspection.js'
 import { USAGE_PLANS, type UsagePlan } from '../shared/usage-plans.js'
 import { config } from './config.js'
 import { aggregatePlusUsage } from './plus-usage-aggregation.js'
@@ -188,15 +188,18 @@ export async function getPlusUsagePanel(options: { force?: boolean; includeTeam?
   const rows: PlusUsageAccountRow[] = accounts.map((account) => {
     const { used5h, used7d, reset5hAt, reset7dAt } = currentCodexUsage(account, now)
     const cycle = estimateFromCycle(used7d, reset7dAt, now)
+    const plan = usagePanelPlan(account)!
+    const fiveHourLimit = plan === 'plus' ? plusFiveHourLimit(account) : undefined
+    const noFiveHour = fiveHourLimit === 'weekly_only' || fiveHourLimit === 'absent'
     return {
-      plan_type: usagePanelPlan(account)!,
+      plan_type: plan, five_hour_limit: fiveHourLimit,
       account_id: account.id,
       account_name: account.name,
       status: account.status,
       schedulable: account.schedulable,
-      used_5h_percent: used5h,
+      used_5h_percent: noFiveHour ? null : used5h,
       used_7d_percent: used7d,
-      reset_5h_at: reset5hAt === null ? null : new Date(reset5hAt).toISOString(),
+      reset_5h_at: noFiveHour || reset5hAt === null ? null : new Date(reset5hAt).toISOString(),
       reset_7d_at: reset7dAt === null ? null : new Date(reset7dAt).toISOString(),
       predicted_exhaustion_hours: cycle.hours_until_exhausted,
       predicted_exhaustion_at: cycle.exhausted_at,

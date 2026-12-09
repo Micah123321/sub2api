@@ -272,6 +272,9 @@ function dotWindow(key: string, value?: DotUsageWindow) {
   }
 }
 function prepareRow(account: PlusUsageAccountRow) {
+  const noFiveHour = account.five_hour_limit === 'weekly_only' || account.five_hour_limit === 'absent'
+  const fiveHour = prepareWindow(noFiveHour ? null : account.used_5h_percent, noFiveHour ? null : account.reset_5h_at)
+  if (noFiveHour) fiveHour.percent = account.five_hour_limit === 'weekly_only' ? '仅周额度' : '无 5h 窗口'
   const scheduling = account.scheduling
   const estimated = scheduling?.expiry_source === 'name_estimate'
   const expiryLabel = scheduling?.expires_at
@@ -284,7 +287,7 @@ function prepareRow(account: PlusUsageAccountRow) {
   return {
     account, id: account.account_id, name: account.account_name, plan: account.plan_type, planLabel: usagePlanLabel(account.plan_type),
     statusText: statusLabel(account.status), statusClass: account.status === 'active' ? 'pill-ok' : account.status === 'rate_limited' ? 'pill-warn' : 'pill-muted',
-    fiveHour: prepareWindow(account.used_5h_percent, account.reset_5h_at), sevenDay: prepareWindow(account.used_7d_percent, account.reset_7d_at),
+    fiveHour, sevenDay: prepareWindow(account.used_7d_percent, account.reset_7d_at),
     dotMode: account.mode === 'manual_dot' ? '手动 Dot' : account.mode === 'auto_dot' ? '自动 Dot' : account.mode === 'normal' ? '普通' : '模式未知',
     dotModeClass: account.mode === 'auto_dot' ? 'pill-warn' : account.mode === 'manual_dot' ? 'pill-ok' : 'pill-muted',
     dotReason: account.reason === '7d_exhausted' ? '7d 已耗尽' : account.reason === '5h_pool_pressure' ? '全池 5h 高用量' : '',

@@ -97,6 +97,20 @@ func TestOpenAIDotFallbackUnknownSelectionsCountTowardHalf(t *testing.T) {
 	require.Equal(t, map[int64]string{1: "5h_pool_pressure", 2: "5h_pool_pressure"}, planDotFallback(accounts, true, now).reasons)
 }
 
+func TestOpenAIDotFallbackPreservesWeeklyOnlyPanelScope(t *testing.T) {
+	now := time.Now()
+	a := fallbackFixture(1, "plus", 100.0, 20.0, now)
+	a.Extra["codex_quota_usage_snapshot"] = map[string]any{"plan_type": "plus", "rate_limit": map[string]any{"primary_window": map[string]any{"limit_window_seconds": 604800.0}}}
+	p := planDotFallback([]Account{a, fallbackFixture(2, "plus", 20.0, 20.0, now)}, true, now)
+	require.Equal(t, 20.0, *p.weighted5h)
+	require.Empty(t, p.reasons)
+	a.Extra["codex_7d_used_percent"] = 100.0
+	p = planDotFallback([]Account{a}, true, now)
+	require.Equal(t, "7d_exhausted", p.reasons[1])
+	a.Extra["codex_5h_window_minutes"] = 300.0
+	require.True(t, dotFallbackUsage(&a, "5h", now).known, "contradictory observations stay unknown rather than claiming no window")
+}
+
 func TestOpenAIDotFallbackWeightedPool(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	// The panel weights Plus at 15 and Team at 70, not an account-count mean.

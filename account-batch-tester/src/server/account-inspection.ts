@@ -55,6 +55,27 @@ export function usagePanelPlan(account: Account): UsagePlan | null {
   return USAGE_PLANS.includes(plan as UsagePlan) ? plan as UsagePlan : null
 }
 
+export function plusFiveHourLimit(account: Account): 'present' | 'weekly_only' | 'absent' | 'unknown' {
+  const record = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value)
+  const minutes = account.extra?.codex_5h_window_minutes
+  const observedFive = minutes === 300 || minutes === '300'
+  const snapshot = account.extra?.codex_quota_usage_snapshot
+  if (snapshot == null) return observedFive ? 'present' : 'unknown'
+  if (!record(snapshot) || (snapshot.plan_type && snapshot.plan_type !== 'plus') || !record(snapshot.rate_limit)) return 'unknown'
+  const durations = new Set<number>()
+  for (const slot of [snapshot.rate_limit.primary_window, snapshot.rate_limit.secondary_window]) {
+    if (slot == null) continue
+    if (!record(slot)) return 'unknown'
+    const seconds = slot.limit_window_seconds
+    if ((seconds !== 18000 && seconds !== 604800 && seconds !== 2592000) || durations.has(seconds)) return 'unknown'
+    durations.add(seconds)
+  }
+  if (durations.has(18000)) return 'present'
+  if (observedFive) return 'unknown'
+  if (durations.size === 1 && durations.has(604800)) return 'weekly_only'
+  return durations.size ? 'absent' : 'unknown'
+}
+
 export function isUsagePanelAccount(account: Account): boolean {
   return account.platform === 'openai' && account.type === 'oauth' && account.parent_account_id == null
     && usagePanelPlan(account) !== null && !isExpiredPlusAccount(account)

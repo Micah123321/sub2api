@@ -270,6 +270,7 @@ export type DotMode = 'normal' | 'manual_dot' | 'auto_dot'
 export type DotFallbackReason = '7d_exhausted' | '5h_pool_pressure'
 
 export interface PlusUsageAccountRow {
+  five_hour_limit?: 'present' | 'weekly_only' | 'absent' | 'unknown'
   mode?: DotMode
   reason?: DotFallbackReason | null
   dot_usage?: AccountDotUsage | null
