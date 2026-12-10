@@ -40,6 +40,55 @@ func TestOpenAIDotFallbackNestedWeeklyAndPartialRecovery(t *testing.T) {
 	require.Equal(t, map[int64]string{1: "5h_pool_pressure"}, p.reasons)
 }
 
+func TestOpenAIDotManualCapturedOrdinaryCooldown(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			a := fallbackFixture(5346, "plus", 0.0, 100.0, now)
+			a.Extra["openai_dot_enabled"] = true
+			reset := now.Add(24*time.Hour + 758289*time.Microsecond)
+			a.RateLimitResetAt = &reset
+			require.True(t, a.IsRateLimited())
+			plan := planDotFallback([]Account{a}, enabled, now)
+			for k, v := range dotFallbackUpdates(&a, plan.reasons[a.ID], now) {
+				a.Extra[k] = v
+			}
+			require.True(t, a.IsSchedulable())
+			require.False(t, a.IsRateLimited())
+			require.True(t, a.Extra["openai_dot_enabled"].(bool))
+			require.False(t, a.IsOpenAIDotFallbackActive())
+			require.Empty(t, dotFallbackUpdates(&a, "", now))
+			s := &OpenAIGatewayService{}
+			s.BlockAccountScheduling(&a, reset, "ordinary_quota")
+			require.False(t, s.isOpenAIAccountRuntimeBlocked(&a))
+			require.False(t, s.isOpenAIAccountRequestRuntimeBlocked(&a, "gpt-6-astra"))
+			require.True(t, s.handleOpenAIDotSchedulingError(&a, 429, http.Header{}, nil, "gpt-6-astra"))
+			require.True(t, s.isOpenAIAccountRequestRuntimeBlocked(&a, "gpt-6-astra"))
+			later := reset.Add(time.Microsecond)
+			a.RateLimitResetAt = &later
+			require.True(t, a.IsRateLimited())
+			require.Empty(t, dotFallbackUpdates(&a, "", now))
+			a.RateLimitResetAt = &reset
+			a.Extra["openai_dot_enabled"] = false
+			require.True(t, a.IsRateLimited())
+			require.False(t, a.IsSchedulable())
+			a.Extra["openai_dot_enabled"] = true
+			until := now.Add(time.Hour)
+			a.TempUnschedulableUntil = &until
+			require.False(t, a.IsSchedulable())
+			a.TempUnschedulableUntil = nil
+			a.OverloadUntil = &until
+			require.False(t, a.IsSchedulable())
+		})
+	}
+	a := fallbackFixture(1, "plus", 0.0, 99.0, now)
+	a.Extra["openai_dot_enabled"] = true
+	reset := now.Add(24 * time.Hour)
+	a.RateLimitResetAt = &reset
+	require.Empty(t, dotFallbackUpdates(&a, "", now))
+	require.True(t, a.IsRateLimited(), "unproven cooldown stays blocking")
+}
+
 func TestOpenAIDotFallbackLateOrdinaryCooldown(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	a := fallbackFixture(1, "plus", 0.0, 100.0, now)

@@ -42,9 +42,9 @@ func TestOpenAIDotFallbackRateLimitPredicate(t *testing.T) {
 			} {
 				require.Contains(t, where, fragment)
 			}
-			require.Equal(t, 2, strings.Count(where, " OR "), "only an expired/absent cooldown or the captured automatic fallback may pass")
+			require.Equal(t, 3, strings.Count(where, " OR "), "manual or automatic Dot still requires the exact captured ordinary deadline")
 			require.Equal(t, 4, strings.Count(where, " AND "), "all automatic fallback guards must be required together")
-			require.NotContains(t, where, "openai_dot_enabled", "manual Dot must not bypass ordinary rate limits")
+			require.Contains(t, where, "openai_dot_enabled", "manual Dot uses the same captured cooldown isolation")
 		})
 	}
 }
@@ -88,11 +88,11 @@ func TestOpenAIDotFallbackCapacityQueryArgumentsAndManualState(t *testing.T) {
 		"a.overload_until <= $3",
 		"a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $3 OR (",
 		"a.platform = 'openai' AND a.type = 'oauth' AND a.parent_account_id IS NULL",
-		"a.extra->'openai_dot_fallback_active' = 'true'::jsonb AND a.extra->>'openai_dot_fallback_normal_reset_at' = (extract(epoch FROM a.rate_limit_reset_at) * 1000000)::bigint::text",
+		"(a.extra->'openai_dot_fallback_active' = 'true'::jsonb OR a.extra->'openai_dot_enabled' = 'true'::jsonb) AND a.extra->>'openai_dot_fallback_normal_reset_at' = (extract(epoch FROM a.rate_limit_reset_at) * 1000000)::bigint::text",
 	} {
 		require.Contains(t, query, fragment)
 	}
-	require.NotContains(t, query, "openai_dot_enabled")
+	require.Contains(t, query, "openai_dot_enabled")
 }
 
 func TestOpenAIDotFallbackMetadataPreservesIndependentCooldowns(t *testing.T) {
@@ -113,7 +113,9 @@ func TestOpenAIDotFallbackMetadataPreservesIndependentCooldowns(t *testing.T) {
 		{"missing captured deadline", true, false, "", 0, true, true},
 		{"milliseconds do not match microseconds", true, false, strconv.FormatInt(normalReset.UnixMilli(), 10), 0, true, true},
 		{"string active is not automatic fallback", "true", false, captured, 0, true, false},
-		{"manual Dot retains ordinary cooldown", false, true, captured, 0, true, true},
+		{"manual Dot isolates captured ordinary cooldown", false, true, captured, 0, false, true},
+		{"manual Dot keeps uncaptured cooldown", false, true, "", 0, true, true},
+		{"manual Dot keeps changed deadline", false, true, captured, time.Microsecond, true, true},
 		{"disabled fallback retains ordinary cooldown", false, false, captured, 0, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

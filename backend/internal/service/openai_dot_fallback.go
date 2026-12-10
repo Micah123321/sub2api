@@ -63,7 +63,7 @@ func (a *Account) IsOpenAIDotFallbackActive() bool {
 // Match only the ordinary quota cooldown captured on entry. A later Dot 429
 // with a different deadline must continue blocking the account.
 func (a *Account) ignoresDotFallbackNormalRateLimit() bool {
-	return a.IsOpenAIDotFallbackActive() && a.RateLimitResetAt != nil &&
+	return a.IsOpenAIDotEnabled() && a.RateLimitResetAt != nil &&
 		fmt.Sprint(a.Extra[OpenAIDotFallbackNormalResetKey]) == strconv.FormatInt(a.RateLimitResetAt.UnixMicro(), 10)
 }
 
@@ -318,6 +318,28 @@ func planDotFallback(accounts []Account, enabled bool, now time.Time) dotFallbac
 }
 
 func dotFallbackUpdates(a *Account, reason string, now time.Time) map[string]any {
+	// Manual Dot needs the same ordinary-cooldown capture even when automatic
+	// fallback is disabled. Preserve the underlying deadline for switching back.
+	manual, _ := a.Extra["openai_dot_enabled"].(bool)
+	if manual && a.IsOpenAIDotEnabled() {
+		updates := map[string]any{}
+		if a.IsOpenAIDotFallbackActive() || a.Extra[OpenAIDotFallbackReasonKey] != nil && a.Extra[OpenAIDotFallbackReasonKey] != "" {
+			updates[OpenAIDotFallbackActiveKey] = false
+			updates[OpenAIDotFallbackReasonKey] = ""
+			updates["openai_dot_fallback_until"] = nil
+		}
+		if a.RateLimitResetAt != nil && now.Before(*a.RateLimitResetAt) && a.Extra[OpenAIDotFallbackNormalResetKey] == nil {
+			for _, window := range []string{"5h", "7d"} {
+				w := dotFallbackUsage(a, window, now)
+				delta := a.RateLimitResetAt.Sub(w.reset)
+				if w.known && w.used >= 100 && !w.reset.IsZero() && delta >= -5*time.Second && delta <= 5*time.Second {
+					updates[OpenAIDotFallbackNormalResetKey] = strconv.FormatInt(a.RateLimitResetAt.UnixMicro(), 10)
+					break
+				}
+			}
+		}
+		return updates
+	}
 	active := reason != ""
 	oldReason, _ := a.Extra[OpenAIDotFallbackReasonKey].(string)
 	if a.IsOpenAIDotFallbackActive() == active && oldReason == reason {

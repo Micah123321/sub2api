@@ -287,6 +287,13 @@ func AccountFromServiceShallow(a *service.Account) *Account {
 		QuotaDimension:          a.QuotaDimension,
 	}
 
+	// Expose the cooldown that applies to the selected transport. The ordinary
+	// quota deadline remains persisted and takes effect again when Dot is off.
+	if a.IsOpenAIDotEnabled() && a.RateLimitResetAt != nil && time.Now().Before(*a.RateLimitResetAt) && !a.IsRateLimited() {
+		out.RateLimitedAt = nil
+		out.RateLimitResetAt = nil
+	}
+
 	// 提取 5h 窗口费用控制和会话数量控制配置（仅 Anthropic OAuth/SetupToken 账号有效）
 	if a.IsAnthropicOAuthOrSetupToken() {
 		if limit := a.GetWindowCostLimit(); limit > 0 {
